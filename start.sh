@@ -108,7 +108,7 @@ cmd_start() {
     --model-dir "$MODEL_DIR" \
     --model-name "$MODEL_NAME" \
     --max-ctx "$MAX_CTX" \
-    "${extra_args[@]}" \
+    ${extra_args[@]+"${extra_args[@]}"} \
     </dev/null >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"
   for _ in $(seq 1 120); do
