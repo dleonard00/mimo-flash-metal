@@ -16,6 +16,7 @@ int main(int argc, char** argv) {
     bool use_dflash = true;
     bool profile = false;
     bool test_c4 = false;
+    bool ab_r3 = false;
     int max_new = 128;
     std::vector<int32_t> prompt;
 
@@ -25,6 +26,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--no-dflash") == 0) use_dflash = false;
         else if (std::strcmp(argv[i], "--profile") == 0) profile = true;
         else if (std::strcmp(argv[i], "--c4") == 0) test_c4 = true;
+        else if (std::strcmp(argv[i], "--ab-r3") == 0) ab_r3 = true;
         else if (std::strcmp(argv[i], "--max-new") == 0 && i + 1 < argc) max_new = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) {
             std::string s = argv[++i];
@@ -40,11 +42,162 @@ int main(int argc, char** argv) {
     if (prompt.empty()) prompt = {151644, 872, 198, 9707, 151645, 198, 151644, 77091, 198};
 
     mimo::MimoEngine eng;
-    if (!eng.init(model_dir, metallib, 32768, use_dflash, test_c4 ? 4u : 1u)) {
+    if (!eng.init(model_dir, metallib, 32768, use_dflash, (test_c4 || ab_r3) ? 4u : 1u)) {
         fprintf(stderr, "Init failed\n");
         return 1;
     }
     eng.set_dflash_enabled(use_dflash);
+
+    if (ab_r3) {
+        std::vector<std::vector<int32_t>> prompts = {
+            {151644, 872, 198, 9707, 151645, 198, 151644, 77091, 198},
+            {151644, 872, 198, 3838, 374, 220, 16, 22, 353, 220, 17, 18, 30, 151645, 198, 151644, 77091, 198},
+            {151644, 872, 198, 7985, 264, 13027, 729, 369, 24098, 13, 151645, 198, 151644, 77091, 198},
+            {151644, 872, 198, 16560, 1246, 264, 650, 742, 4299, 13, 151645, 198, 151644, 77091, 198},
+        };
+        // 1. Exact c1 AR vs BR=1 vs BR=2 across all 4 prompts (128 toks each!)
+        auto chk = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+            for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) if (a[i] != b[i]) return (int)i;
+            return (a.size() == b.size()) ? -1 : (int)std::min(a.size(), b.size());
+        };
+        auto run_c1 = [&](int pidx, bool df, uint32_t br, double* tps_out) {
+            eng.reset_slot(0);
+            eng.set_dflash_enabled(df);
+            eng.set_tree_br(br);
+            eng.reset_dflash_stats();
+            uint64_t r = 42; uint32_t c = 0; double pm = 0;
+            int32_t t = eng.prefill_slot_cached(0, prompts[pidx], df, 0.0f, 0, 1.0f, r, &c, &pm);
+            std::vector<int32_t> o; o.push_back(t);
+            auto t0 = std::chrono::steady_clock::now();
+            while ((int)o.size() < max_new) {
+                if (df && (int)o.size() + 1 < max_new) {
+                    std::vector<int32_t> em;
+                    t = eng.dflash_step_slot(0, t, 0.0f, 0, 1.0f, r, em);
+                    for (int32_t x : em) { o.push_back(x); if ((int)o.size() >= max_new) break; }
+                } else {
+                    int32_t sid = 0; eng.forward_batch_decode(&sid, &t, 1u, &t); o.push_back(t);
+                }
+            }
+            double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            *tps_out = (double)(o.size() - 1) / s;
+            return o;
+        };
+        double sum_br1 = 0, sum_br2 = 0;
+        int ex1 = 0, ex2 = 0;
+        for (int pi = 0; pi < 4; ++pi) {
+            double t_ar = 0, t_1 = 0, t_2 = 0;
+            auto r_ar = run_c1(pi, false, 1u, &t_ar);
+            auto r_1  = run_c1(pi, true,  1u, &t_1);
+            auto r_2  = run_c1(pi, true,  2u, &t_2);
+            int d1 = chk(r_ar, r_1), d2 = chk(r_ar, r_2);
+            if (d1 == -1) ++ex1;
+            if (d2 == -1) ++ex2;
+            sum_br1 += t_1; sum_br2 += t_2;
+            printf("[c1 P%d] AR=%.2f | BR1=%.2f (par=%d) | BR2=%.2f (par=%d, delta=%+.1f%%)\n",
+                   pi, t_ar, t_1, d1, t_2, d2, 100.0 * (t_2 - t_1) / t_1);
+        }
+        printf("[c1 SUMMARY] BR1 mean=%.2f (%d/4 EXACT) | BR2 mean=%.2f (%d/4 EXACT, %+.2f%%)\n",
+               sum_br1 / 4.0, ex1, sum_br2 / 4.0, ex2, 100.0 * (sum_br2 - sum_br1) / sum_br1);
+
+        // 2. Exact c4 AR reference + M8 verification (retiring finished streams cleanly!)
+        auto run_c4 = [&](bool df, uint32_t max_m, const char* label) {
+            eng.set_dflash_enabled(df);
+            eng.set_df_use_nax_c1(false);
+            eng.set_batch_max_m(max_m);
+            eng.reset_dflash_stats();
+            int32_t anchors[4] = {};
+            uint64_t rngs[4] = {42,43,44,45};
+            std::vector<int32_t> outs[4];
+            for (int i = 0; i < 4; ++i) {
+                eng.reset_slot(i);
+                uint32_t c = 0; double pm = 0;
+                anchors[i] = eng.prefill_slot_cached(i, prompts[i], df, 0.0f, 0, 1.0f, rngs[i], &c, &pm);
+                outs[i].push_back(anchors[i]);
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            int total_em = 0;
+            while (true) {
+                int32_t act_idx[4], sids[4], a_in[4], top_ks[4] = {0,0,0,0};
+                float temps[4] = {0,0,0,0}, top_ps[4] = {1,1,1,1};
+                uint64_t r_in[4];
+                uint32_t n_act = 0;
+                for (int i = 0; i < 4; ++i) {
+                    if ((int)outs[i].size() < max_new) {
+                        act_idx[n_act] = i; sids[n_act] = i; a_in[n_act] = anchors[i]; r_in[n_act] = rngs[i]; ++n_act;
+                    }
+                }
+                if (n_act == 0) break;
+                if (df && n_act == 1u) {
+                    int idx = act_idx[0];
+                    std::vector<int32_t> em;
+                    anchors[idx] = eng.dflash_step_slot(idx, anchors[idx], 0.0f, 0, 1.0f, rngs[idx], em);
+                    for (int32_t x : em) if ((int)outs[idx].size() < max_new) { outs[idx].push_back(x); ++total_em; }
+                } else if (df) {
+                    int32_t em[32] = {}, cnts[4] = {}, new_a[4] = {};
+                    eng.dflash_batch_step_k(sids, a_in, temps, top_ks, top_ps, r_in, n_act, em, cnts, new_a);
+                    for (uint32_t k = 0; k < n_act; ++k) {
+                        int idx = act_idx[k];
+                        anchors[idx] = new_a[k]; rngs[idx] = r_in[k];
+                        for (int j = 0; j < cnts[k]; ++j)
+                            if ((int)outs[idx].size() < max_new) { outs[idx].push_back(em[k * 8 + j]); ++total_em; }
+                    }
+                } else {
+                    int32_t nxt[4] = {};
+                    eng.forward_batch_decode(sids, a_in, n_act, nxt);
+                    for (uint32_t k = 0; k < n_act; ++k) {
+                        int idx = act_idx[k];
+                        anchors[idx] = nxt[k];
+                        if ((int)outs[idx].size() < max_new) { outs[idx].push_back(nxt[k]); ++total_em; }
+                    }
+                }
+            }
+            double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const auto& st = eng.dflash_stats();
+            printf("[c4 %s] %.2f agg tok/s (cycles=%llu acc=%.1f%%)\n",
+                   label, (double)total_em / s, (unsigned long long)st.cycles,
+                   st.proposed ? 100.0 * st.accepted / st.proposed : 0.0);
+            std::vector<std::vector<int32_t>> ret(4);
+            for (int i = 0; i < 4; ++i) ret[i] = outs[i];
+            return ret;
+        };
+        auto ref_c4 = run_c4(false, 8u,  "AR_REF");
+        auto df_m8  = run_c4(true,  8u,  "DF_M8");
+        int exact = 0;
+        for (int i = 0; i < 4; ++i) {
+            int mm = chk(ref_c4[i], df_m8[i]);
+            if (mm == -1) ++exact;
+            else printf("   stream %d first diff @ %d\n", i, mm);
+        }
+        printf("   -> c4 M8 parity vs AR: %d/4 EXACT\n", exact);
+        run_c4(true, 24u, "DF_M24");
+
+        // 3. Exact Prefill B=130 (exercises BM=128 FP8 + BM=128 Direct-Gather MoE + BQ=64 Full Attn!) vs 1x1 AR parity!
+        {
+            std::vector<int32_t> long_p;
+            while (long_p.size() < 130) {
+                for (int32_t x : prompts[2]) { long_p.push_back(x); if (long_p.size() >= 130) break; }
+            }
+            eng.reset_slot(0);
+            uint64_t r0 = 42; uint32_t c0 = 0; double pm0 = 0;
+            int32_t pf_tok = eng.prefill_slot_cached(0, long_p, false, 0.0f, 0, 1.0f, r0, &c0, &pm0);
+            eng.reset_slot(1);
+            int32_t ar_tok = 0;
+            for (size_t i = 0; i < long_p.size(); ++i) {
+                int32_t sid = 1, tok = long_p[i];
+                eng.forward_batch_decode(&sid, &tok, 1u, &ar_tok);
+            }
+            printf("[PREFILL B=130 PARITY] R4_NAX=%d vs AR_1x1=%d -> %s (pf_ms=%.2f)\n",
+                   pf_tok, ar_tok, (pf_tok == ar_tok) ? "EXACT PASS" : "MISMATCH!", pm0);
+            // Also check 4K prefill throughput!
+            std::vector<int32_t> p4k(4096);
+            for (size_t i = 0; i < 4096; ++i) p4k[i] = prompts[2][i % prompts[2].size()];
+            eng.reset_slot(0);
+            double pm4k = 0;
+            int32_t t4k = eng.prefill_slot_cached(0, p4k, true, 0.0f, 0, 1.0f, r0, &c0, &pm4k);
+            printf("[PREFILL 4096] tok=%d ms=%.2f (%.1f tok/s)\n", t4k, pm4k, 4096.0 * 1000.0 / pm4k);
+        }
+        return 0;
+    }
 
     if (test_c4) {
         std::vector<std::vector<int32_t>> prompts = {

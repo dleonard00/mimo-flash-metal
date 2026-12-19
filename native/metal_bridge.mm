@@ -582,6 +582,13 @@ void mm_enc_barrier(MMContext* ctx) {
                           visibilityOptions:MTL4VisibilityOptionDevice];
 }
 
+void mm_enc_blit_barrier(MMContext* ctx) {
+    if (!ctx || !ctx->encoder) return;
+    [ctx->encoder barrierAfterEncoderStages:(MTLStageDispatch | MTLStageBlit)
+                        beforeEncoderStages:(MTLStageDispatch | MTLStageBlit)
+                          visibilityOptions:MTL4VisibilityOptionDevice];
+}
+
 void mm_enc_dispatch_tg(MMContext* ctx, uint32_t gx, uint32_t gy, uint32_t gz,
                         uint32_t tx, uint32_t ty, uint32_t tz) {
     if (!ctx || !ctx->encoder) return;
@@ -654,19 +661,42 @@ void mm_set_qos_interactive(void) {
     setpriority(PRIO_DARWIN_PROCESS, 0, 0);
 }
 
+static uint64_t g_spin_wait_ns = 5000000ULL;
+static bool g_spin_wait_inited = false;
+
+static inline uint64_t get_spin_wait_ns() {
+    if (!g_spin_wait_inited) {
+        g_spin_wait_inited = true;
+        if (const char* e = std::getenv("MIMO_SPIN_WAIT_MS")) {
+            double ms = std::atof(e);
+            if (ms < 0.0) ms = 0.0;
+            if (ms > 100.0) ms = 100.0;
+            g_spin_wait_ns = (uint64_t)(ms * 1000000.0);
+        }
+    }
+    return g_spin_wait_ns;
+}
+
 int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
     if (!ctx) return -1;
-    // Ultra-low-latency MTLSharedEvent spin-wait path (safe with 3-Bank Split-Queue Residency:
-    // every bank <= 185 GiB, so commit + signalEvent <= 370 GiB << 480 GiB maxWired!).
+    // Ultra-low-latency MTLSharedEvent spin-wait path (configurable via MIMO_SPIN_WAIT_MS)
     if (!timing) {
         [ctx->cmdbuf endCommandBuffer];
         id<MTL4CommandBuffer> cbs[1] = { ctx->cmdbuf };
         uint64_t target = ++ctx->event_counter;
         [ctx->queue commit:cbs count:1];
         [ctx->queue signalEvent:ctx->event value:target];
+        uint64_t spin_lim = get_spin_wait_ns();
+        if (spin_lim == 0ULL) {
+            if (![ctx->event waitUntilSignaledValue:target timeoutMS:60000]) {
+                fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s)\n");
+                return -1;
+            }
+            return 0;
+        }
         uint64_t spin_start = monotonic_ns();
         while (ctx->event.signaledValue < target) {
-            if ((monotonic_ns() - spin_start) > 5000000ULL) {
+            if ((monotonic_ns() - spin_start) > spin_lim) {
                 if (![ctx->event waitUntilSignaledValue:target timeoutMS:60000]) {
                     fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s)\n");
                     return -1;

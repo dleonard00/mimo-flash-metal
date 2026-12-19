@@ -579,76 +579,84 @@ struct MimoWeights {
         for (auto& w : workers) w.join();
         if (failed.load()) return false;
 
-        // Unfuse TP=4 QKV projections into contiguous [Q, K, V] FP8 with exact scale blocks
+        // Unfuse TP=4 QKV projections into contiguous [Q, K, V] FP8 in parallel across 12 threads!
         {
-            SafetensorsIndex::AlignedBounce bounce(8u * 1024u * 1024u);
-            std::vector<uint8_t> raw_w;
-            std::vector<float> raw_s;
-            for (const auto& qj : qkv_jobs) {
-                auto itw = idx.tensors.find(qj.key_w);
-                auto its = idx.tensors.find(qj.key_s);
-                if (itw == idx.tensors.end() || its == idx.tensors.end()) {
-                    fprintf(stderr, "[weights] MISSING QKV %s\n", qj.key_w.c_str());
-                    return false;
-                }
-                const TensorInfo& tw = itw->second;
-                const TensorInfo& ts = its->second;
-                raw_w.resize(tw.nbytes);
-                raw_s.resize(ts.nbytes / sizeof(float));
-                int fdw = ::open(tw.file_path.c_str(), O_RDONLY);
-                SafetensorsIndex::configure_direct_io(fdw);
-                bool ok = SafetensorsIndex::pread_exact(fdw, raw_w.data(), tw.nbytes, tw.file_offset, bounce);
-                ::close(fdw);
-                int fds = ::open(ts.file_path.c_str(), O_RDONLY);
-                SafetensorsIndex::configure_direct_io(fds);
-                ok = ok && SafetensorsIndex::pread_exact(fds, raw_s.data(), ts.nbytes, ts.file_offset, bounce);
-                ::close(fds);
-                if (!ok) return false;
-
-                constexpr size_t K = MimoConfig::H; // 4096
-                constexpr size_t KB = K / 128;      // 32
-                constexpr int DEG = 4;
-                size_t q_r = 16 * 192; // 3072 per rank
-                size_t k_r = qj.is_swa ? (2 * 192) : (1 * 192); // 384 or 192
-                size_t v_r = qj.is_swa ? (2 * 128) : (1 * 128); // 256 or 128
-                size_t shard = q_r + k_r + v_r; // 3712 or 3392
-                size_t s_per_rank = (shard + 127) / 128; // 29 or 27
-
-                size_t q_tot = DEG * q_r; // 12288
-                size_t k_tot = DEG * k_r; // 1536 or 768
-                uint8_t* dw = static_cast<uint8_t*>(qj.dst_w);
-                float* ds = static_cast<float*>(qj.dst_s);
-
-                for (int r = 0; r < DEG; ++r) {
-                    const uint8_t* rw = raw_w.data() + (size_t)r * shard * K;
-                    const float* rs = raw_s.data() + (size_t)r * s_per_rank * KB;
-                    // Copy Q, K, V rows contiguously
-                    std::memcpy(dw + (size_t)r * q_r * K, rw, q_r * K);
-                    std::memcpy(dw + (q_tot + (size_t)r * k_r) * K, rw + q_r * K, k_r * K);
-                    std::memcpy(dw + (q_tot + k_tot + (size_t)r * v_r) * K, rw + (q_r + k_r) * K, v_r * K);
-
-                    if (qj.is_swa) {
-                        // 128-row blocks: Q=24, K=3, V=2 (exact!)
-                        std::memcpy(ds + (size_t)r * 24 * KB, rs, 24 * KB * sizeof(float));
-                        std::memcpy(ds + (96 + (size_t)r * 3) * KB, rs + 24 * KB, 3 * KB * sizeof(float));
-                        std::memcpy(ds + (108 + (size_t)r * 2) * KB, rs + 27 * KB, 2 * KB * sizeof(float));
-                    } else {
-                        // 64-row blocks: Q=48, K=3, V=2 (exact! total 212 blocks)
-                        // Within rank r: local rows 0..3071 -> rs[0..23], 3072..3199 -> rs[24],
-                        // 3200..3263 -> rs[25] (K), 3264..3327 -> rs[25] (V), 3328..3391 -> rs[26] (V).
-                        for (size_t hb = 0; hb < 48; ++hb) {
-                            std::memcpy(ds + ((size_t)r * 48 + hb) * KB, rs + (hb / 2) * KB, KB * sizeof(float));
+            std::atomic<size_t> next_qkv{0};
+            std::atomic<bool> qkv_fail{false};
+            const int qkv_threads = std::min<int>(12, (int)std::max<size_t>(1, qkv_jobs.size()));
+            std::vector<std::thread> qkv_workers;
+            qkv_workers.reserve(qkv_threads);
+            for (int t = 0; t < qkv_threads; ++t) {
+                qkv_workers.emplace_back([&]() {
+                    SafetensorsIndex::AlignedBounce bounce(8u * 1024u * 1024u);
+                    std::vector<uint8_t> raw_w;
+                    std::vector<float> raw_s;
+                    while (!qkv_fail.load(std::memory_order_relaxed)) {
+                        size_t qi = next_qkv.fetch_add(1, std::memory_order_relaxed);
+                        if (qi >= qkv_jobs.size()) break;
+                        const auto& qj = qkv_jobs[qi];
+                        auto itw = idx.tensors.find(qj.key_w);
+                        auto its = idx.tensors.find(qj.key_s);
+                        if (itw == idx.tensors.end() || its == idx.tensors.end()) {
+                            fprintf(stderr, "[weights] MISSING QKV %s\n", qj.key_w.c_str());
+                            qkv_fail.store(true);
+                            break;
                         }
-                        // K: 3 half-blocks
-                        std::memcpy(ds + (192 + (size_t)r * 3 + 0) * KB, rs + 24 * KB, KB * sizeof(float));
-                        std::memcpy(ds + (192 + (size_t)r * 3 + 1) * KB, rs + 24 * KB, KB * sizeof(float));
-                        std::memcpy(ds + (192 + (size_t)r * 3 + 2) * KB, rs + 25 * KB, KB * sizeof(float));
-                        // V: 2 half-blocks
-                        std::memcpy(ds + (204 + (size_t)r * 2 + 0) * KB, rs + 25 * KB, KB * sizeof(float));
-                        std::memcpy(ds + (204 + (size_t)r * 2 + 1) * KB, rs + 26 * KB, KB * sizeof(float));
+                        const TensorInfo& tw = itw->second;
+                        const TensorInfo& ts = its->second;
+                        raw_w.resize(tw.nbytes);
+                        raw_s.resize(ts.nbytes / sizeof(float));
+                        int fdw = ::open(tw.file_path.c_str(), O_RDONLY);
+                        SafetensorsIndex::configure_direct_io(fdw);
+                        bool ok = (fdw >= 0) && SafetensorsIndex::pread_exact(fdw, raw_w.data(), tw.nbytes, tw.file_offset, bounce);
+                        if (fdw >= 0) ::close(fdw);
+                        int fds = ::open(ts.file_path.c_str(), O_RDONLY);
+                        SafetensorsIndex::configure_direct_io(fds);
+                        ok = ok && (fds >= 0) && SafetensorsIndex::pread_exact(fds, raw_s.data(), ts.nbytes, ts.file_offset, bounce);
+                        if (fds >= 0) ::close(fds);
+                        if (!ok) { qkv_fail.store(true); break; }
+
+                        constexpr size_t K = MimoConfig::H; // 4096
+                        constexpr size_t KB = K / 128;      // 32
+                        constexpr int DEG = 4;
+                        size_t q_r = 16 * 192; // 3072 per rank
+                        size_t k_r = qj.is_swa ? (2 * 192) : (1 * 192); // 384 or 192
+                        size_t v_r = qj.is_swa ? (2 * 128) : (1 * 128); // 256 or 128
+                        size_t shard = q_r + k_r + v_r; // 3712 or 3392
+                        size_t s_per_rank = (shard + 127) / 128; // 29 or 27
+
+                        size_t q_tot = DEG * q_r; // 12288
+                        size_t k_tot = DEG * k_r; // 1536 or 768
+                        uint8_t* dw = static_cast<uint8_t*>(qj.dst_w);
+                        float* ds = static_cast<float*>(qj.dst_s);
+
+                        for (int r = 0; r < DEG; ++r) {
+                            const uint8_t* rw = raw_w.data() + (size_t)r * shard * K;
+                            const float* rs = raw_s.data() + (size_t)r * s_per_rank * KB;
+                            std::memcpy(dw + (size_t)r * q_r * K, rw, q_r * K);
+                            std::memcpy(dw + (q_tot + (size_t)r * k_r) * K, rw + q_r * K, k_r * K);
+                            std::memcpy(dw + (q_tot + k_tot + (size_t)r * v_r) * K, rw + (q_r + k_r) * K, v_r * K);
+
+                            if (qj.is_swa) {
+                                std::memcpy(ds + (size_t)r * 24 * KB, rs, 24 * KB * sizeof(float));
+                                std::memcpy(ds + (96 + (size_t)r * 3) * KB, rs + 24 * KB, 3 * KB * sizeof(float));
+                                std::memcpy(ds + (108 + (size_t)r * 2) * KB, rs + 27 * KB, 2 * KB * sizeof(float));
+                            } else {
+                                for (size_t hb = 0; hb < 48; ++hb) {
+                                    std::memcpy(ds + ((size_t)r * 48 + hb) * KB, rs + (hb / 2) * KB, KB * sizeof(float));
+                                }
+                                std::memcpy(ds + (192 + (size_t)r * 3 + 0) * KB, rs + 24 * KB, KB * sizeof(float));
+                                std::memcpy(ds + (192 + (size_t)r * 3 + 1) * KB, rs + 24 * KB, KB * sizeof(float));
+                                std::memcpy(ds + (192 + (size_t)r * 3 + 2) * KB, rs + 25 * KB, KB * sizeof(float));
+                                std::memcpy(ds + (204 + (size_t)r * 2 + 0) * KB, rs + 25 * KB, KB * sizeof(float));
+                                std::memcpy(ds + (204 + (size_t)r * 2 + 1) * KB, rs + 26 * KB, KB * sizeof(float));
+                            }
+                        }
                     }
-                }
+                });
             }
+            for (auto& w : qkv_workers) w.join();
+            if (qkv_fail.load()) return false;
         }
 
         // Load & Q4_0-quantize DFlash weights + draft lm_head in parallel across 16 threads!

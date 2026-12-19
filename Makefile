@@ -6,7 +6,7 @@ CXX := xcrun -sdk $(SDK) clang++ -O3 -std=c++20 -arch arm64
 INCLUDES := -I native -I src
 LDFLAGS := -lpthread -framework Metal -framework Foundation -framework Accelerate
 
-all: build/mimo.metallib build/mimo-test build/libmimo_metal.dylib
+all: build/mimo.metallib build/mimo-test build/libmimo_metal.dylib build/mimo-flash-http
 
 build:
 	mkdir -p build
@@ -17,7 +17,10 @@ build/kernels_mimo.air: metal/kernels_mimo.metal metal/common.metal | build
 build/kernels_prefill.air: metal/kernels_prefill.metal metal/common.metal | build
 	$(METAL) -c metal/kernels_prefill.metal -o $@
 
-build/mimo.metallib: build/kernels_mimo.air build/kernels_prefill.air
+build/kernels_r4.air: metal/kernels_r4.metal metal/common.metal | build
+	$(METAL) -c metal/kernels_r4.metal -o $@
+
+build/mimo.metallib: build/kernels_mimo.air build/kernels_prefill.air build/kernels_r4.air
 	$(METALLIB) $^ -o $@
 
 build/metal_bridge.o: native/metal_bridge.mm native/metal_bridge.h | build
@@ -29,7 +32,13 @@ build/test_main.o: src/test_main.cpp src/engine.hpp src/weights.hpp src/arena.hp
 build/c_api.o: src/c_api.cpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
 	$(CXX) -fPIC $(INCLUDES) -c src/c_api.cpp -o $@
 
+build/http_server.o: src/http_server.cpp src/bpe_detok.hpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
+	$(CXX) $(INCLUDES) -c src/http_server.cpp -o $@
+
 build/mimo-test: build/test_main.o build/metal_bridge.o
+	$(CXX) $^ $(LDFLAGS) -o $@
+
+build/mimo-flash-http: build/http_server.o build/metal_bridge.o
 	$(CXX) $^ $(LDFLAGS) -o $@
 
 build/libmimo_metal.dylib: build/c_api.o build/metal_bridge.o

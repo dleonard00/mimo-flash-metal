@@ -8,7 +8,10 @@ cd "$DIR"
 HOST="${HOST:-${MIMO_FLASH_HOST:-0.0.0.0}}"
 PORT="${PORT:-${MIMO_FLASH_PORT:-8099}}"
 MAX_CTX="${MAX_CTX:-${MIMO_FLASH_MAX_CTX:-32768}}"
-MODEL_DIR="${MODEL_DIR:-${MIMO_FLASH_MODEL_DIR:-$HOME/models/XiaomiMiMo/MiMo-V2.6-Flash-MOPD}}"
+SLOTS="${SLOTS:-${MIMO_FLASH_SLOTS:-8}}"
+DEFAULT_MODEL_DIR="$HOME/apps/ai/models/xiaomi/MiMo-V2.6-Flash-MOPD"
+[[ ! -d "$DEFAULT_MODEL_DIR" ]] && DEFAULT_MODEL_DIR="$HOME/models/XiaomiMiMo/MiMo-V2.6-Flash-MOPD"
+MODEL_DIR="${MODEL_DIR:-${MIMO_FLASH_MODEL_DIR:-$DEFAULT_MODEL_DIR}}"
 MODEL_NAME="${MODEL_NAME:-${MIMO_FLASH_MODEL_NAME:-mimo-v2.6-flash}}"
 NO_DFLASH="${MIMO_NO_DFLASH:-0}"
 PYTHON_BIN="${MIMO_FLASH_PYTHON:-$DIR/.venv/bin/python}"
@@ -17,6 +20,7 @@ export MIMO_DFLASH_PRUNER="${MIMO_DFLASH_PRUNER:-bayes}"
 export MIMO_DFLASH_TAU="${MIMO_DFLASH_TAU:-0.65}"
 export MIMO_BATCH_K="${MIMO_BATCH_K:-0}"
 export MIMO_BATCH_MAX_M="${MIMO_BATCH_MAX_M:-24}"
+export MIMO_TREE_BR="${MIMO_TREE_BR:-2}"
 export MIMO_DFLASH_QUANT="${MIMO_DFLASH_QUANT:-q4}"
 
 usage() {
@@ -70,6 +74,7 @@ while [[ $# -gt 0 ]]; do
     --host) HOST="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --max-ctx) MAX_CTX="$2"; shift 2 ;;
+    --slots) SLOTS="$2"; shift 2 ;;
     --no-dflash) NO_DFLASH=1; shift ;;
     --dflash-quant) export MIMO_DFLASH_QUANT="$2"; shift 2 ;;
     --dflash-pruner) export MIMO_DFLASH_PRUNER="$2"; shift 2 ;;
@@ -98,18 +103,31 @@ cmd_start() {
     echo "Creating .venv with uv..."
     (cd "$DIR" && uv sync)
   fi
-  if [[ ! -f "$DIR/build/libmimo_metal.dylib" || ! -f "$DIR/build/mimo.metallib" ]]; then
-    (cd "$DIR" && make -j8)
+  if [[ ! -f "$DIR/build/mimo-flash-http" || ! -f "$DIR/build/mimo.metallib" ]]; then
+    (cd "$DIR" && make -j4)
   fi
   extra_args=()
   [[ "$NO_DFLASH" == "1" ]] && extra_args+=(--no-dflash)
-  nohup "$PYTHON_BIN" "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR" \
-    --model-name "$MODEL_NAME" \
-    --max-ctx "$MAX_CTX" \
-    ${extra_args[@]+"${extra_args[@]}"} \
-    </dev/null >>"$LOG_FILE" 2>&1 &
+  if [[ "${MIMO_USE_PYTHON_SERVER:-0}" == "1" ]]; then
+    nohup "$PYTHON_BIN" "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --model-name "$MODEL_NAME" \
+      --max-ctx "$MAX_CTX" \
+      ${extra_args[@]+"${extra_args[@]}"} \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  else
+    nohup "$DIR/build/mimo-flash-http" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --model-name "$MODEL_NAME" \
+      --max-ctx "$MAX_CTX" \
+      --slots "$SLOTS" \
+      --repo-dir "$DIR" \
+      --python "$PYTHON_BIN" \
+      ${extra_args[@]+"${extra_args[@]}"} \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  fi
   echo $! >"$PID_FILE"
   for _ in $(seq 1 120); do
     if url_ready; then echo "mimo-flash-metal ready at ${URL}"; return 0; fi
