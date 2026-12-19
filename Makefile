@@ -23,7 +23,10 @@ build/kernels_r4.air: metal/kernels_r4.metal metal/common.metal | build
 build/kernels_r5.air: metal/kernels_r5.metal metal/common.metal | build
 	$(METAL) -c metal/kernels_r5.metal -o $@
 
-build/mimo.metallib: build/kernels_mimo.air build/kernels_prefill.air build/kernels_r4.air build/kernels_r5.air
+build/kernels_r6.air: metal/kernels_r6.metal metal/common.metal | build
+	$(METAL) -c metal/kernels_r6.metal -o $@
+
+build/mimo.metallib: build/kernels_mimo.air build/kernels_prefill.air build/kernels_r4.air build/kernels_r5.air build/kernels_r6.air
 	$(METALLIB) $^ -o $@
 
 build/metal_bridge.o: native/metal_bridge.mm native/metal_bridge.h | build

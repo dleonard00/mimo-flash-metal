@@ -43,9 +43,12 @@ static constexpr int CMD_RING = 4; // Rotating (allocator, cmdbuf, const_slice) 
 static constexpr size_t CONST_SLOT_SIZE = CONST_RING_SIZE / CMD_RING;
 static constexpr int NUM_BANKS = 3; // 0: layers 0..31 (~168 GiB), 1: layers 32..63 (~163 GiB), 2: dspark (~24 GiB)
 
+static constexpr int MAX_LIBS = 8;
+
 struct MMContext {
     id<MTLDevice> device;
-    id<MTLLibrary> library;
+    id<MTLLibrary> libs[MAX_LIBS];
+    int num_libs;
     id<MTL4CommandQueue> queues[NUM_BANKS];
     id<MTLResidencySet> bank_res[NUM_BANKS];
     bool bank_dirty[NUM_BANKS];
@@ -80,14 +83,71 @@ MMContext* mm_init(const char* metallib_path) {
         }
 
         NSError* err = nil;
-        id<MTLLibrary> lib = nil;
+        id<MTLLibrary> libs[MAX_LIBS];
+        for (int i = 0; i < MAX_LIBS; ++i) libs[i] = nil;
+        int num_libs = 0;
         if (metallib_path && metallib_path[0] != '\0') {
-            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib_path]];
-            lib = [dev newLibraryWithURL:url error:&err];
-            if (!lib) {
-                fprintf(stderr, "[metal] Failed to load metallib '%s': %s\n",
-                        metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
-                return nullptr;
+            NSString* pathStr = [NSString stringWithUTF8String:metallib_path];
+            BOOL isDir = NO;
+            BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:pathStr isDirectory:&isDir];
+            if (exists && !isDir && [pathStr hasSuffix:@".metallib"]) {
+                NSURL* url = [NSURL fileURLWithPath:pathStr];
+                id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&err];
+                if (lib) libs[num_libs++] = lib;
+            }
+            if (num_libs == 0) {
+                // Zero-Xcode Runtime Metal 4.1 parallel compilation fallback (works on CLT-only Macs!)
+                NSString* metalDir = isDir ? pathStr : [[pathStr stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"../metal"];
+                if (![[NSFileManager defaultManager] fileExistsAtPath:[metalDir stringByAppendingPathComponent:@"common.metal"]]) {
+                    metalDir = [[pathStr stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"metal"];
+                }
+                if (![[NSFileManager defaultManager] fileExistsAtPath:[metalDir stringByAppendingPathComponent:@"common.metal"]]) {
+                    metalDir = @"metal";
+                }
+                NSString* cSrc = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"common.metal"]
+                                                           encoding:NSUTF8StringEncoding error:&err];
+                if (!cSrc) {
+                    fprintf(stderr, "[metal] Failed to load metallib '%s' and fallback common.metal not found in '%s'\n",
+                            metallib_path, metalDir.UTF8String);
+                    return nullptr;
+                }
+                NSArray<NSString*>* names = @[@"kernels_mimo.metal", @"kernels_prefill.metal", @"kernels_r4.metal", @"kernels_r5.metal", @"kernels_r6.metal"];
+                NSMutableArray<NSString*>* activeFiles = [NSMutableArray array];
+                for (NSString* nm in names) {
+                    NSString* fp = [metalDir stringByAppendingPathComponent:nm];
+                    if ([[NSFileManager defaultManager] fileExistsAtPath:fp]) [activeFiles addObject:fp];
+                }
+                NSUInteger nf = activeFiles.count;
+                std::vector<id<MTLLibrary>> compiled(nf, nil);
+                std::vector<NSError*> comp_errs(nf, nil);
+                id<MTLLibrary> __strong * compiledPtr = compiled.data();
+                NSError* __strong * errsPtr = comp_errs.data();
+                dispatch_apply(nf, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t idx) {
+                    @autoreleasepool {
+                        NSError* lerr = nil;
+                        NSString* kSrc = [NSString stringWithContentsOfFile:activeFiles[idx]
+                                                                   encoding:NSUTF8StringEncoding error:&lerr];
+                        if (!kSrc) { errsPtr[idx] = lerr; return; }
+                        kSrc = [kSrc stringByReplacingOccurrencesOfString:@"#include \"common.metal\"" withString:cSrc];
+                        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+                        opts.languageVersion = (MTLLanguageVersion)((4 << 16) | 1); // Metal 4.1
+                        opts.mathMode = MTLMathModeFast;
+                        id<MTLLibrary> lib = [dev newLibraryWithSource:kSrc options:opts error:&lerr];
+                        compiledPtr[idx] = lib;
+                        if (!lib) errsPtr[idx] = lerr;
+                    }
+                });
+                for (NSUInteger i = 0; i < nf && num_libs < MAX_LIBS; ++i) {
+                    if (!compiled[i]) {
+                        fprintf(stderr, "[metal] Runtime Metal 4.1 compile failed for %s: %s\n",
+                                activeFiles[i].UTF8String,
+                                comp_errs[i] ? comp_errs[i].localizedDescription.UTF8String : "unknown");
+                        return nullptr;
+                    }
+                    libs[num_libs++] = compiled[i];
+                }
+                fprintf(stderr, "[metal] Zero-Xcode Runtime Metal 4.1 compiled %d shader libraries from %s\n",
+                        num_libs, metalDir.UTF8String);
             }
         }
 
@@ -148,7 +208,8 @@ MMContext* mm_init(const char* metallib_path) {
 
         MMContext* ctx = new MMContext();
         ctx->device = dev;
-        ctx->library = lib;
+        ctx->num_libs = num_libs;
+        for (int i = 0; i < MAX_LIBS; ++i) ctx->libs[i] = libs[i];
         for (int b = 0; b < NUM_BANKS; ++b) {
             ctx->queues[b] = queues[b];
             ctx->bank_res[b] = bank_res[b];
@@ -236,7 +297,8 @@ void mm_destroy(MMContext* ctx) {
         ctx->residency = nil;
         ctx->listener = nil;
         ctx->event = nil;
-        ctx->library = nil;
+        for (int i = 0; i < MAX_LIBS; ++i) ctx->libs[i] = nil;
+        ctx->num_libs = 0;
         ctx->device = nil;
         delete ctx;
     }
@@ -438,11 +500,15 @@ int mm_residency_commit(MMContext* ctx) {
 }
 
 MMPipeline* mm_pipeline_create(MMContext* ctx, const char* fn_name) {
-    if (!ctx || !ctx->library || !fn_name) return nullptr;
+    if (!ctx || ctx->num_libs <= 0 || !fn_name) return nullptr;
     @autoreleasepool {
-        id<MTLFunction> fn = [ctx->library newFunctionWithName:[NSString stringWithUTF8String:fn_name]];
+        NSString* nsName = [NSString stringWithUTF8String:fn_name];
+        id<MTLFunction> fn = nil;
+        for (int i = 0; i < ctx->num_libs && !fn; ++i) {
+            if (ctx->libs[i]) fn = [ctx->libs[i] newFunctionWithName:nsName];
+        }
         if (!fn) {
-            fprintf(stderr, "[metal] Function '%s' not found in metallib\n", fn_name);
+            fprintf(stderr, "[metal] Function '%s' not found in metallib/runtime libraries\n", fn_name);
             return nullptr;
         }
         NSError* err = nil;

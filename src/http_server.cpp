@@ -262,7 +262,7 @@ public:
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[8] = {};
+    int32_t toks[16] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -499,7 +499,11 @@ public:
                         rngs[k] = r->seed;
                     }
                     double pf_ms = 0.0;
-                    bool batch_init_df = eng->dflash_enabled() && ((active.size() + cnt) < 12u);
+                    static uint32_t ar_xover = []() {
+                        const char* e = std::getenv("MIMO_AR_CROSSOVER");
+                        return e ? (uint32_t)std::max(2, std::atoi(e)) : 99u;
+                    }();
+                    bool batch_init_df = eng->dflash_enabled() && ((active.size() + cnt) < ar_xover);
                     if (eng->prefill_batch_cold(sids, ptrs, batch_init_df,
                                                 temps, top_ks, top_ps, rngs, first_toks, &pf_ms)) {
                         for (size_t k = 0; k < cnt; ++k) {
@@ -615,14 +619,14 @@ public:
                     free_slots.push_back(sid);
                     continue;
                 }
-                int32_t out_buf[8];
+                int32_t out_buf[16];
                 int n_em = 0;
-                if (eng->dflash_enabled() && !sl.df_bypassed && rem >= 2 && (eng->seq_len(sid) + MimoConfig::DFLASH_BLOCK < eng->max_ctx())) {
+                if (eng->dflash_enabled() && !sl.df_bypassed && rem >= 2 && (eng->seq_len(sid) + 16u < eng->max_ctx())) {
                     std::vector<int32_t> em;
-                    em.reserve(8);
+                    em.reserve(16);
                     sl.anchor_tok = eng->dflash_step_slot(
                         sid, sl.anchor_tok, sl.req->temperature, sl.req->top_k, sl.req->top_p, sl.rng, em);
-                    n_em = std::min<int>((int)em.size(), 8);
+                    n_em = std::min<int>((int)em.size(), 16);
                     for (int i = 0; i < n_em; ++i) out_buf[i] = em[i];
                 } else {
                     int32_t nxt = 0;
@@ -651,7 +655,11 @@ public:
                 float top_ps[MimoEngine::MAX_SLOTS];
                 uint64_t rngs[MimoEngine::MAX_SLOTS];
                 uint32_t n_act = 0;
-                bool can_df = eng->dflash_enabled() && (active.size() < 12u);
+                static uint32_t ar_xover = []() {
+                    const char* e = std::getenv("MIMO_AR_CROSSOVER");
+                    return e ? (uint32_t)std::max(2, std::atoi(e)) : 99u;
+                }();
+                bool can_df = eng->dflash_enabled() && (active.size() < ar_xover);
                 for (auto& kv : active) {
                     if (n_act < max_slots) {
                         int s = kv.first;
@@ -666,9 +674,8 @@ public:
                         ++n_act;
                     }
                 }
-                // Move 37 Concurrent MoE Speculation Crossover: at B_streams >= 12, pure batched AR beats DFlash
-                // on the 256-expert top-8 coupon-collector curve (353+ agg tok/s vs 314-346)!
-                if (!can_df && n_act >= 12u) {
+                // Move 37 Concurrent MoE Speculation Crossover: at B_streams >= ar_xover, bypass DFlash -> pure batched AR
+                if (!can_df && n_act >= ar_xover) {
                     for (uint32_t i = 0; i < n_act; ++i) active[sids[i]].df_bypassed = true;
                 }
                 int32_t out_all[MimoEngine::MAX_SLOTS * 8] = {};
