@@ -340,8 +340,8 @@ kernel void mimo_router_topk_and_buckets(
     atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sg < p.B) {
-        device const float* row = logits + (uint64_t)sg * p.E;
+    for (uint b = sg; b < p.B; b += 8u) {
+        device const float* row = logits + (uint64_t)b * p.E;
         float orig[8], ch[8];
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < 8u; ++j) {
@@ -385,8 +385,8 @@ kernel void mimo_router_topk_and_buckets(
             #pragma clang loop unroll(full)
             for (uint k = 0u; k < 8u; ++k) {
                 uint e = top_id[k];
-                out_ids[(uint64_t)sg * 8u + k] = e;
-                out_weights[(uint64_t)sg * 8u + k] = top_w[k] * inv;
+                out_ids[(uint64_t)b * 8u + k] = e;
+                out_weights[(uint64_t)b * 8u + k] = top_w[k] * inv;
                 atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
             }
         }

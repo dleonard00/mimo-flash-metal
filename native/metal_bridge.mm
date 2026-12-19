@@ -656,9 +656,18 @@ int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
     return 0;
 }
 
+static id g_latency_activity = nil;
+
 void mm_set_qos_interactive(void) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     setpriority(PRIO_DARWIN_PROCESS, 0, 0);
+    if (!g_latency_activity) {
+        @autoreleasepool {
+            g_latency_activity = [[NSProcessInfo processInfo]
+                beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+                                  reason:@"mimo-flash-metal realtime GPU inference"];
+        }
+    }
 }
 
 static uint64_t g_spin_wait_ns = 5000000ULL;

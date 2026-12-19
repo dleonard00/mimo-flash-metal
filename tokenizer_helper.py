@@ -28,53 +28,63 @@ def main():
         try:
             body = json.loads(line)
             endpoint = body.get("_endpoint", "openai")
-            messages = list(body.get("messages", []))
-            if endpoint == "anthropic":
-                sys_prompt = body.get("system")
-                if sys_prompt:
-                    if isinstance(sys_prompt, list):
-                        sys_text = "".join(p.get("text", "") for p in sys_prompt if isinstance(p, dict))
-                    else:
-                        sys_text = str(sys_prompt)
-                    messages = [{"role": "system", "content": sys_text}] + messages
-
-            ct_kwargs = dict(body.get("chat_template_kwargs") or {})
-            if endpoint == "anthropic":
-                enable_thinking = bool((body.get("thinking") or {}).get("type") == "enabled")
+            if endpoint == "completions":
+                prompt = body.get("prompt", "")
+                if isinstance(prompt, list):
+                    prompt = prompt[0] if prompt else ""
+                ids = tok.encode(str(prompt), add_special_tokens=False)
+                in_thinking = False
+                has_tools = False
+                stop = body.get("stop") or []
             else:
-                enable_thinking = ct_kwargs.pop("enable_thinking", body.get("enable_thinking", True))
-                if isinstance(body.get("thinking"), dict):
-                    t_type = body["thinking"].get("type", "enabled")
-                    if t_type == "disabled":
-                        enable_thinking = False
-                    elif t_type == "enabled":
-                        enable_thinking = True
+                messages = list(body.get("messages", []))
+                if endpoint == "anthropic":
+                    sys_prompt = body.get("system")
+                    if sys_prompt:
+                        if isinstance(sys_prompt, list):
+                            sys_text = "".join(p.get("text", "") for p in sys_prompt if isinstance(p, dict))
+                        else:
+                            sys_text = str(sys_prompt)
+                        messages = [{"role": "system", "content": sys_text}] + messages
 
-            tools = body.get("tools")
-            if tools:
-                ct_kwargs["tools"] = tools
+                ct_kwargs = dict(body.get("chat_template_kwargs") or {})
+                if endpoint == "anthropic":
+                    enable_thinking = bool((body.get("thinking") or {}).get("type") == "enabled")
+                else:
+                    enable_thinking = ct_kwargs.pop("enable_thinking", body.get("enable_thinking", True))
+                    if isinstance(body.get("thinking"), dict):
+                        t_type = body["thinking"].get("type", "enabled")
+                        if t_type == "disabled":
+                            enable_thinking = False
+                        elif t_type == "enabled":
+                            enable_thinking = True
 
-            norm_msgs = []
-            for m in messages:
-                role = m.get("role", "user")
-                content = m.get("content", "")
-                if isinstance(content, list):
-                    parts = []
-                    for p in content:
-                        if isinstance(p, str):
-                            parts.append(p)
-                        elif isinstance(p, dict) and p.get("type") == "text":
-                            parts.append(p.get("text", ""))
-                    content = "".join(parts)
-                norm_msgs.append({"role": role, "content": content})
+                tools = body.get("tools")
+                has_tools = bool(tools)
+                if tools:
+                    ct_kwargs["tools"] = tools
 
-            rendered = tok.apply_chat_template(
-                norm_msgs, tokenize=False, add_generation_prompt=True,
-                enable_thinking=enable_thinking, **ct_kwargs
-            )
-            ids = tok.encode(rendered, add_special_tokens=False)
-            in_thinking = (len(ids) > 0 and ids[-1] == TOK_THINK_OPEN)
-            stop = body.get("stop_sequences" if endpoint == "anthropic" else "stop") or []
+                norm_msgs = []
+                for m in messages:
+                    role = m.get("role", "user")
+                    content = m.get("content", "")
+                    if isinstance(content, list):
+                        parts = []
+                        for p in content:
+                            if isinstance(p, str):
+                                parts.append(p)
+                            elif isinstance(p, dict) and p.get("type") == "text":
+                                parts.append(p.get("text", ""))
+                        content = "".join(parts)
+                    norm_msgs.append({"role": role, "content": content})
+
+                rendered = tok.apply_chat_template(
+                    norm_msgs, tokenize=False, add_generation_prompt=True,
+                    enable_thinking=enable_thinking, **ct_kwargs
+                )
+                ids = tok.encode(rendered, add_special_tokens=False)
+                in_thinking = (len(ids) > 0 and ids[-1] == TOK_THINK_OPEN)
+                stop = body.get("stop_sequences" if endpoint == "anthropic" else "stop") or []
             if isinstance(stop, str):
                 stop = [stop]
             temp = float(body.get("temperature", 0.0) or 0.0)
@@ -85,6 +95,7 @@ def main():
             out = {
                 "ids": ids,
                 "in_thinking": in_thinking,
+                "has_tools": has_tools,
                 "stream": bool(body.get("stream", False)),
                 "max_tokens": max_toks,
                 "temperature": temp,

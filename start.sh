@@ -8,8 +8,9 @@ cd "$DIR"
 HOST="${HOST:-${MIMO_FLASH_HOST:-0.0.0.0}}"
 PORT="${PORT:-${MIMO_FLASH_PORT:-8099}}"
 MAX_CTX="${MAX_CTX:-${MIMO_FLASH_MAX_CTX:-32768}}"
-SLOTS="${SLOTS:-${MIMO_FLASH_SLOTS:-8}}"
+SLOTS="${SLOTS:-${MIMO_FLASH_SLOTS:-16}}"
 DEFAULT_MODEL_DIR="$HOME/apps/ai/models/xiaomi/MiMo-V2.6-Flash-MOPD"
+[[ ! -d "$DEFAULT_MODEL_DIR" ]] && DEFAULT_MODEL_DIR="/Users/Shared/ai/models/xiaomi/MiMo-V2.6-Flash-MOPD"
 [[ ! -d "$DEFAULT_MODEL_DIR" ]] && DEFAULT_MODEL_DIR="$HOME/models/XiaomiMiMo/MiMo-V2.6-Flash-MOPD"
 MODEL_DIR="${MODEL_DIR:-${MIMO_FLASH_MODEL_DIR:-$DEFAULT_MODEL_DIR}}"
 MODEL_NAME="${MODEL_NAME:-${MIMO_FLASH_MODEL_NAME:-mimo-v2.6-flash}}"
@@ -19,9 +20,9 @@ PYTHON_BIN="${MIMO_FLASH_PYTHON:-$DIR/.venv/bin/python}"
 export MIMO_DFLASH_PRUNER="${MIMO_DFLASH_PRUNER:-bayes}"
 export MIMO_DFLASH_TAU="${MIMO_DFLASH_TAU:-0.65}"
 export MIMO_BATCH_K="${MIMO_BATCH_K:-0}"
-export MIMO_BATCH_MAX_M="${MIMO_BATCH_MAX_M:-24}"
 export MIMO_TREE_BR="${MIMO_TREE_BR:-2}"
 export MIMO_DFLASH_QUANT="${MIMO_DFLASH_QUANT:-q4}"
+export MIMO_PLD="${MIMO_PLD:-1}"
 
 usage() {
   cat <<EOF
@@ -117,7 +118,7 @@ cmd_start() {
       ${extra_args[@]+"${extra_args[@]}"} \
       </dev/null >>"$LOG_FILE" 2>&1 &
   else
-    nohup "$DIR/build/mimo-flash-http" \
+    nohup caffeinate -dims "$DIR/build/mimo-flash-http" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --model-name "$MODEL_NAME" \

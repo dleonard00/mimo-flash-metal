@@ -1624,8 +1624,8 @@ kernel void mimo_qkv_rope_kv_write(
 
         uint k_off = p.q_heads * p.head_dim + kvh * p.head_dim;
         device const bfloat* k_src = row + k_off;
-        uint64_t k_idx = p.is_swa ? ((uint64_t)cpos * p.kv_heads + kvh)
-                                  : ((uint64_t)kvh * p.cache_cap + cpos);
+        // Head-major for BOTH Full and SWA: [slot, kvh, cpos, dim]
+        uint64_t k_idx = (uint64_t)kvh * p.cache_cap + cpos;
         device bfloat* k_dst = k_cache + (uint64_t)slot * p.slot_stride_k + k_idx * p.head_dim;
         if (tid < 32u) {
             float x0 = (float)k_src[tid];
@@ -1639,8 +1639,7 @@ kernel void mimo_qkv_rope_kv_write(
 
         if (tid < p.v_dim) {
             uint v_off = p.q_heads * p.head_dim + p.kv_heads * p.head_dim + kvh * p.v_dim;
-            uint64_t v_idx = p.is_swa ? ((uint64_t)cpos * p.kv_heads + kvh)
-                                      : ((uint64_t)kvh * p.cache_cap + cpos);
+            uint64_t v_idx = (uint64_t)kvh * p.cache_cap + cpos;
             device bfloat* v_dst = v_cache + (uint64_t)slot * p.slot_stride_v + v_idx * p.v_dim;
             v_dst[tid] = (bfloat)((float)row[v_off + tid] * p.v_scale);
         }
@@ -1701,12 +1700,11 @@ kernel void mimo_gqa_decode_sdpa(
     float q4 = (float)q_ptr[lane * 6u + 4u] * sc2;
     float q5 = (float)q_ptr[lane * 6u + 5u] * sc2;
 
-    device const bfloat* kb = k_cache + (uint64_t)slot * p.slot_stride_k
-                            + (p.is_swa ? ((uint64_t)kvh * 192u) : ((uint64_t)kvh * p.cache_cap * 192u));
-    device const bfloat* vb = v_cache + (uint64_t)slot * p.slot_stride_v
-                            + (p.is_swa ? ((uint64_t)kvh * 128u) : ((uint64_t)kvh * p.cache_cap * 128u));
-    uint64_t k_step = p.is_swa ? ((uint64_t)p.kv_heads * 192u) : 192ull;
-    uint64_t v_step = p.is_swa ? ((uint64_t)p.kv_heads * 128u) : 128ull;
+    // Head-major layout for BOTH Full and SWA: [slot, kvh, cpos, dim]
+    device const bfloat* kb = k_cache + (uint64_t)slot * p.slot_stride_k + (uint64_t)kvh * p.cache_cap * 192u;
+    device const bfloat* vb = v_cache + (uint64_t)slot * p.slot_stride_v + (uint64_t)kvh * p.cache_cap * 128u;
+    uint64_t k_step = 192ull;
+    uint64_t v_step = 128ull;
     uint cap_mask = p.cache_cap - 1u;
 
     float m = (p.has_sink && sg == 0u) ? (sink_bias[h] * LOG2E) : -INFINITY;

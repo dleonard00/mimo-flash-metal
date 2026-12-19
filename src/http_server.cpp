@@ -87,6 +87,7 @@ struct ParsedPrompt {
     std::string error;
     std::vector<int32_t> ids;
     bool in_thinking = false;
+    bool has_tools = false;
     bool stream = false;
     int max_tokens = 2048;
     float temperature = 0.0f;
@@ -162,7 +163,7 @@ public:
         return true;
     }
 
-    ParsedPrompt parse_and_tokenize(const std::string& raw_body, bool is_anthropic) {
+    ParsedPrompt parse_and_tokenize(const std::string& raw_body, const char* endpoint_tag) {
         ParsedPrompt res;
         std::string line;
         line.reserve(raw_body.size() + 32);
@@ -173,7 +174,9 @@ public:
             } else {
                 line.push_back(c);
                 if (!injected && c == '{') {
-                    line.append(is_anthropic ? "\"_endpoint\":\"anthropic\"," : "\"_endpoint\":\"openai\",");
+                    line.append("\"_endpoint\":\"");
+                    line.append(endpoint_tag);
+                    line.append("\",");
                     injected = true;
                 }
             }
@@ -222,6 +225,7 @@ public:
             p = (size_t)(endp - resp.c_str());
         }
         if ((p = find_val("in_thinking")) != std::string::npos) res.in_thinking = (resp.compare(p, 4, "true") == 0);
+        if ((p = find_val("has_tools")) != std::string::npos) res.has_tools = (resp.compare(p, 4, "true") == 0);
         if ((p = find_val("stream")) != std::string::npos) res.stream = (resp.compare(p, 4, "true") == 0);
         if ((p = find_val("max_tokens")) != std::string::npos) res.max_tokens = std::max(1, (int)std::strtol(resp.c_str() + p, nullptr, 10));
         if ((p = find_val("temperature")) != std::string::npos) res.temperature = std::strtof(resp.c_str() + p, nullptr);
@@ -306,6 +310,7 @@ struct ActiveSlot {
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
     uint32_t gen_tokens = 0;
+    bool df_bypassed = false;
 };
 
 class NativeEngineWorker {
@@ -316,7 +321,20 @@ public:
     std::mutex pend_mu;
     std::condition_variable pend_cv;
     std::deque<std::shared_ptr<GenRequest>> pending;
+    std::atomic<int> in_flight_tok{0};
     std::atomic<bool> stop_flag{false};
+
+    struct TokGuard {
+        NativeEngineWorker* w;
+        explicit TokGuard(NativeEngineWorker* worker) : w(worker) {
+            w->in_flight_tok.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~TokGuard() {
+            if (w->in_flight_tok.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                w->pend_cv.notify_all();
+            }
+        }
+    };
 
     std::map<int, ActiveSlot> active;
     std::vector<int> free_slots;
@@ -403,68 +421,151 @@ public:
     }
 
     void admit_pending() {
-        bool woke_idle = false;
         while (!free_slots.empty()) {
-            std::shared_ptr<GenRequest> req;
+            std::vector<std::shared_ptr<GenRequest>> batch;
             {
                 std::unique_lock<std::mutex> lk(pend_mu);
                 if (active.empty() && pending.empty()) {
                     pend_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
                         return !pending.empty() || stop_flag.load();
                     });
-                    if (!pending.empty()) woke_idle = true;
                 }
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
-                if (woke_idle) {
-                    // Brief 1ms micro-coalesce when waking from idle so simultaneous c4/c8 bursts batch cleanly!
-                    woke_idle = false;
-                    lk.unlock();
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    lk.lock();
-                    if (pending.empty()) break;
+                // Move 37 Zero-Penalty TokGuard: c1 waits 0.00ms (in_flight_tok==0);
+                // simultaneous c4/c8/c16 bursts wait ONLY until concurrent tokenizers finish (max 25ms)!
+                if (in_flight_tok.load(std::memory_order_acquire) > 0 && pending.size() < free_slots.size()) {
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+                    pend_cv.wait_until(lk, deadline, [&]() {
+                        return (in_flight_tok.load(std::memory_order_acquire) == 0) ||
+                               pending.size() >= free_slots.size() || stop_flag.load();
+                    });
                 }
-                req = pending.front();
-                pending.pop_front();
+                if (stop_flag.load()) return;
+                while (!pending.empty() && batch.size() < free_slots.size()) {
+                    auto r = pending.front();
+                    pending.pop_front();
+                    if (!r->cancelled.load(std::memory_order_relaxed)) batch.push_back(std::move(r));
+                }
             }
-            if (req->cancelled.load(std::memory_order_relaxed)) continue;
-            int sid = free_slots.front();
-            free_slots.erase(free_slots.begin());
+            if (batch.empty()) break;
 
-            uint32_t cached = 0;
-            double pf_ms = 0.0;
-            uint32_t plen = (uint32_t)req->prompt_ids.size();
-            uint64_t rng = req->seed;
-            if (plen == 0 || plen + 1u >= eng->max_ctx()) {
-                StreamEvent done;
-                done.type = StreamEvent::DONE;
-                done.prompt_tokens = plen;
-                req->push_event(done);
-                free_slots.push_back(sid);
-                continue;
+            // Partition into batchable cold prompts (len<=512, no prefix cache hit) vs solo cached/long prompts
+            std::vector<std::shared_ptr<GenRequest>> cold_q, solo_q;
+            for (auto& req : batch) {
+                uint32_t plen = (uint32_t)req->prompt_ids.size();
+                if (plen == 0 || plen + 1u >= eng->max_ctx()) {
+                    StreamEvent done;
+                    done.type = StreamEvent::DONE;
+                    done.prompt_tokens = plen;
+                    req->push_event(done);
+                    continue;
+                }
+                if (plen <= 512u && !eng->has_prefix_match(req->prompt_ids)) cold_q.push_back(req);
+                else solo_q.push_back(req);
             }
-            int32_t first_tok = eng->prefill_slot_cached(
-                sid, req->prompt_ids, eng->dflash_enabled(),
-                req->temperature, req->top_k, req->top_p, rng, &cached, &pf_ms);
 
-            ActiveSlot sl;
-            sl.slot_id = sid;
-            sl.req = req;
-            sl.anchor_tok = first_tok;
-            sl.rng = rng;
-            sl.prompt_tokens = plen;
-            sl.cached_tokens = cached;
-            sl.gen_tokens = 0;
+            // 1. Move 37 Multi-Slot Batched Cold Prefill (ONE 48L weight pass for up to sum<=1024 tokens!)
+            size_t ci = 0;
+            while (ci < cold_q.size()) {
+                size_t cj = ci;
+                uint32_t sum_toks = 0u;
+                const uint32_t lim_toks = eng->dflash_enabled() ? MimoEngine::DFLASH_RING : MimoEngine::PREFILL_CHUNK;
+                while (cj < cold_q.size() && (cj - ci) < free_slots.size()) {
+                    uint32_t pl = (uint32_t)cold_q[cj]->prompt_ids.size();
+                    if (cj > ci && sum_toks + pl > lim_toks) break;
+                    sum_toks += pl;
+                    ++cj;
+                }
+                size_t cnt = cj - ci;
+                if (cnt >= 2) {
+                    int32_t sids[MimoEngine::MAX_SLOTS];
+                    float temps[MimoEngine::MAX_SLOTS];
+                    int32_t top_ks[MimoEngine::MAX_SLOTS];
+                    float top_ps[MimoEngine::MAX_SLOTS];
+                    uint64_t rngs[MimoEngine::MAX_SLOTS];
+                    int32_t first_toks[MimoEngine::MAX_SLOTS];
+                    std::vector<const std::vector<int32_t>*> ptrs;
+                    ptrs.reserve(cnt);
+                    for (size_t k = 0; k < cnt; ++k) {
+                        int sid = free_slots.front();
+                        free_slots.erase(free_slots.begin());
+                        sids[k] = sid;
+                        auto& r = cold_q[ci + k];
+                        ptrs.push_back(&r->prompt_ids);
+                        temps[k] = r->temperature;
+                        top_ks[k] = r->top_k;
+                        top_ps[k] = r->top_p;
+                        rngs[k] = r->seed;
+                    }
+                    double pf_ms = 0.0;
+                    bool batch_init_df = eng->dflash_enabled() && ((active.size() + cnt) < 12u);
+                    if (eng->prefill_batch_cold(sids, ptrs, batch_init_df,
+                                                temps, top_ks, top_ps, rngs, first_toks, &pf_ms)) {
+                        for (size_t k = 0; k < cnt; ++k) {
+                            auto& r = cold_q[ci + k];
+                            ActiveSlot sl;
+                            sl.slot_id = sids[k];
+                            sl.req = r;
+                            sl.anchor_tok = first_toks[k];
+                            sl.rng = rngs[k];
+                            sl.prompt_tokens = (uint32_t)r->prompt_ids.size();
+                            sl.cached_tokens = 0u;
+                            sl.gen_tokens = 0u;
+                            sl.df_bypassed = !batch_init_df;
+                            bool done_now = handle_tokens(sl, &first_toks[k], 1);
+                            if (sl.prompt_tokens >= 256u) eng->commit_pending_prefix_snapshot(sids[k]);
+                            if (done_now) {
+                                eng->reset_slot(sids[k]);
+                                free_slots.push_back(sids[k]);
+                            } else {
+                                active[sids[k]] = std::move(sl);
+                            }
+                        }
+                        sync_stats();
+                    } else {
+                        for (size_t k = 0; k < cnt; ++k) {
+                            free_slots.push_back(sids[k]);
+                            solo_q.push_back(cold_q[ci + k]);
+                        }
+                    }
+                } else {
+                    solo_q.push_back(cold_q[ci]);
+                }
+                ci = cj;
+            }
 
-            // Emit first token to SSE stream BEFORE committing deferred prefix snapshot (0ms TTFT penalty!)
-            bool done_now = handle_tokens(sl, &first_tok, 1);
-            if (plen >= 256u) eng->commit_pending_prefix_snapshot(sid);
-            sync_stats();
-            if (done_now) {
-                eng->reset_slot(sid);
-                free_slots.push_back(sid);
-            } else {
-                active[sid] = std::move(sl);
+            // 2. Solo cached / long prefill
+            for (auto& req : solo_q) {
+                if (free_slots.empty()) break;
+                int sid = free_slots.front();
+                free_slots.erase(free_slots.begin());
+                uint32_t cached = 0;
+                double pf_ms = 0.0;
+                uint32_t plen = (uint32_t)req->prompt_ids.size();
+                uint64_t rng = req->seed;
+                int32_t first_tok = eng->prefill_slot_cached(
+                    sid, req->prompt_ids, eng->dflash_enabled(),
+                    req->temperature, req->top_k, req->top_p, rng, &cached, &pf_ms);
+
+                ActiveSlot sl;
+                sl.slot_id = sid;
+                sl.req = req;
+                sl.anchor_tok = first_tok;
+                sl.rng = rng;
+                sl.prompt_tokens = plen;
+                sl.cached_tokens = cached;
+                sl.gen_tokens = 0;
+
+                bool done_now = handle_tokens(sl, &first_tok, 1);
+                if (plen >= 256u) eng->commit_pending_prefix_snapshot(sid);
+                sync_stats();
+                if (done_now) {
+                    eng->reset_slot(sid);
+                    free_slots.push_back(sid);
+                } else {
+                    active[sid] = std::move(sl);
+                }
             }
         }
     }
@@ -516,7 +617,7 @@ public:
                 }
                 int32_t out_buf[8];
                 int n_em = 0;
-                if (eng->dflash_enabled() && rem >= 2 && (eng->seq_len(sid) + MimoConfig::DFLASH_BLOCK < eng->max_ctx())) {
+                if (eng->dflash_enabled() && !sl.df_bypassed && rem >= 2 && (eng->seq_len(sid) + MimoConfig::DFLASH_BLOCK < eng->max_ctx())) {
                     std::vector<int32_t> em;
                     em.reserve(8);
                     sl.anchor_tok = eng->dflash_step_slot(
@@ -550,12 +651,12 @@ public:
                 float top_ps[MimoEngine::MAX_SLOTS];
                 uint64_t rngs[MimoEngine::MAX_SLOTS];
                 uint32_t n_act = 0;
-                bool can_df = eng->dflash_enabled();
+                bool can_df = eng->dflash_enabled() && (active.size() < 12u);
                 for (auto& kv : active) {
                     if (n_act < max_slots) {
                         int s = kv.first;
                         ActiveSlot& sl = kv.second;
-                        if (eng->seq_len(s) + 8u >= eng->max_ctx()) can_df = false;
+                        if (sl.df_bypassed || eng->seq_len(s) + 8u >= eng->max_ctx()) can_df = false;
                         sids[n_act] = s;
                         anchors[n_act] = sl.anchor_tok;
                         temps[n_act] = sl.req->temperature;
@@ -564,6 +665,11 @@ public:
                         rngs[n_act] = sl.rng;
                         ++n_act;
                     }
+                }
+                // Move 37 Concurrent MoE Speculation Crossover: at B_streams >= 12, pure batched AR beats DFlash
+                // on the 256-expert top-8 coupon-collector curve (353+ agg tok/s vs 314-346)!
+                if (!can_df && n_act >= 12u) {
+                    for (uint32_t i = 0; i < n_act; ++i) active[sids[i]].df_bypassed = true;
                 }
                 int32_t out_all[MimoEngine::MAX_SLOTS * 8] = {};
                 int32_t cnts[MimoEngine::MAX_SLOTS] = {};
@@ -797,8 +903,80 @@ static std::string make_models_json(ServerCtx* sc) {
     return out;
 }
 
+// Clean XML tool-call parser for MiMo-V2.6 (<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>)
+struct ParsedToolCall {
+    std::string id;
+    std::string name;
+    std::string args_json;
+};
+
+static std::vector<ParsedToolCall> extract_mimo_tool_calls(const std::string& raw, std::string& clean_text) {
+    std::vector<ParsedToolCall> calls;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t s = raw.find("<tool_call>", pos);
+        if (s == std::string::npos) {
+            clean_text.append(raw, pos, std::string::npos);
+            break;
+        }
+        clean_text.append(raw, pos, s - pos);
+        size_t e = raw.find("</tool_call>", s);
+        if (e == std::string::npos) {
+            clean_text.append(raw, s, std::string::npos);
+            break;
+        }
+        std::string blk = raw.substr(s + 11, e - (s + 11));
+        pos = e + 12;
+
+        size_t fn_pos = blk.find("<function=");
+        if (fn_pos == std::string::npos) continue;
+        size_t fn_gt = blk.find('>', fn_pos + 10);
+        if (fn_gt == std::string::npos) continue;
+        ParsedToolCall tc;
+        tc.id = gen_hex_id("call_", 16);
+        tc.name = blk.substr(fn_pos + 10, fn_gt - (fn_pos + 10));
+        size_t fn_end = blk.find("</function>", fn_gt + 1);
+        std::string body = (fn_end == std::string::npos) ? blk.substr(fn_gt + 1) : blk.substr(fn_gt + 1, fn_end - (fn_gt + 1));
+
+        std::string args = "{";
+        size_t p = 0;
+        bool first = true;
+        while ((p = body.find("<parameter=", p)) != std::string::npos) {
+            size_t pgt = body.find('>', p + 11);
+            if (pgt == std::string::npos) break;
+            std::string k = body.substr(p + 11, pgt - (p + 11));
+            size_t pend = body.find("</parameter>", pgt + 1);
+            if (pend == std::string::npos) break;
+            std::string v = body.substr(pgt + 1, pend - (pgt + 1));
+            while (!v.empty() && (v.front() == '\n' || v.front() == '\r')) v.erase(v.begin());
+            while (!v.empty() && (v.back() == '\n' || v.back() == '\r')) v.pop_back();
+            if (!first) args.push_back(',');
+            first = false;
+            args.append("\"").append(json_escape(k)).append("\":");
+            bool is_json_lit = (!v.empty() && (v.front() == '{' || v.front() == '[' || v == "true" || v == "false" || v == "null"));
+            if (!is_json_lit && !v.empty()) {
+                char* endp = nullptr;
+                std::strtod(v.c_str(), &endp);
+                if (endp && *endp == '\0') is_json_lit = true;
+            }
+            if (is_json_lit) args.append(v);
+            else args.append("\"").append(json_escape(v)).append("\"");
+            p = pend + 12;
+        }
+        args.push_back('}');
+        tc.args_json = std::move(args);
+        calls.push_back(std::move(tc));
+    }
+    while (!clean_text.empty() && (clean_text.back() == '\n' || clean_text.back() == ' ')) clean_text.pop_back();
+    return calls;
+}
+
 static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, false);
+    ParsedPrompt pp;
+    {
+        NativeEngineWorker::TokGuard tg(sc->worker);
+        pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
+    }
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
@@ -974,13 +1152,36 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
         }
     }
     std::string body;
-    body.reserve(content_acc.size() + reasoning_acc.size() + 384);
+    body.reserve(content_acc.size() + reasoning_acc.size() + 512);
+    std::vector<ParsedToolCall> tcs;
+    std::string final_content = content_acc;
+    if (pp.has_tools && content_acc.find("<tool_call>") != std::string::npos) {
+        final_content.clear();
+        tcs = extract_mimo_tool_calls(content_acc, final_content);
+        if (!tcs.empty()) finish_reason = "tool_calls";
+    }
     body.append("{\"id\":\"").append(req_id).append("\",\"object\":\"chat.completion\",\"created\":")
         .append(std::to_string(created)).append(",\"model\":\"").append(esc_model)
-        .append("\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"")
-        .append(json_escape(content_acc)).append("\"");
+        .append("\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+    if (!tcs.empty() && final_content.empty()) {
+        body.append("null");
+    } else {
+        body.append("\"").append(json_escape(final_content)).append("\"");
+    }
     if (!reasoning_acc.empty()) {
         body.append(",\"reasoning_content\":\"").append(json_escape(reasoning_acc)).append("\"");
+    }
+    if (!tcs.empty()) {
+        body.append(",\"tool_calls\":[");
+        for (size_t i = 0; i < tcs.size(); ++i) {
+            if (i > 0) body.push_back(',');
+            body.append("{\"id\":\"").append(tcs[i].id)
+                .append("\",\"type\":\"function\",\"function\":{\"name\":\"")
+                .append(json_escape(tcs[i].name))
+                .append("\",\"arguments\":\"")
+                .append(json_escape(tcs[i].args_json)).append("\"}}");
+        }
+        body.append("]");
     }
     body.append("},\"finish_reason\":\"").append(finish_reason)
         .append("\"}],\"usage\":{\"prompt_tokens\":").append(std::to_string(pt))
@@ -990,8 +1191,140 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
     return send_http_json(fd, 200, "OK", body, req.keep_alive);
 }
 
+static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& req) {
+    ParsedPrompt pp;
+    {
+        NativeEngineWorker::TokGuard tg(sc->worker);
+        pp = sc->tok_client->parse_and_tokenize(req.body, "completions");
+    }
+    if (!pp.ok) {
+        return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+    }
+
+    auto greq = std::make_shared<GenRequest>();
+    greq->prompt_ids = std::move(pp.ids);
+    greq->max_tokens = pp.max_tokens;
+    greq->temperature = pp.temperature;
+    greq->top_p = pp.top_p;
+    greq->top_k = pp.top_k;
+    greq->seed = pp.seed;
+    greq->in_thinking = false;
+    greq->stop_strings = std::move(pp.stop_strings);
+    sc->worker->submit(greq);
+
+    std::string req_id = gen_hex_id("cmpl-", 20);
+    long long created = (long long)time(nullptr);
+    std::string esc_model = json_escape(pp.req_model.empty() ? sc->model_name : pp.req_model);
+    StreamDetok detok;
+    uint32_t pt = 0, ct = 0, gt = 0;
+    const char* finish_reason = "length";
+
+    if (pp.stream) {
+        if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
+        std::string tail_chk;
+        StreamEvent ev;
+        while (greq->pop_event(ev)) {
+            pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
+            if (ev.type == StreamEvent::TOKENS) {
+                std::string delta;
+                bool hit_stop = false;
+                for (int i = 0; i < ev.n_toks; ++i) {
+                    std::string d = detok.push_bytes(sc->detok->bytes_of(ev.toks[i]));
+                    if (!d.empty()) {
+                        delta.append(d);
+                        if (!greq->stop_strings.empty()) {
+                            tail_chk.append(d);
+                            if (tail_chk.size() > 256) tail_chk.erase(0, tail_chk.size() - 256);
+                            for (const auto& st : greq->stop_strings) {
+                                if (tail_chk.size() >= st.size() &&
+                                    tail_chk.compare(tail_chk.size() - st.size(), st.size(), st) == 0) {
+                                    greq->cancelled.store(true);
+                                    hit_stop = true;
+                                    break;
+                                }
+                            }
+                            if (hit_stop) break;
+                        }
+                    }
+                }
+                if (!delta.empty()) {
+                    std::string chunk = "data: {\"id\":\"" + req_id + "\",\"object\":\"text_completion\",\"created\":" +
+                        std::to_string(created) + ",\"model\":\"" + esc_model +
+                        "\",\"choices\":[{\"text\":\"" + json_escape(delta) + "\",\"index\":0,\"finish_reason\":null}]}\n\n";
+                    if (!send_chunk(fd, chunk)) { greq->cancelled.store(true); return false; }
+                }
+                if (hit_stop) { finish_reason = "stop"; break; }
+            } else {
+                finish_reason = ev.finish_length ? "length" : "stop";
+                std::string t = detok.flush();
+                if (!t.empty()) {
+                    std::string chunk = "data: {\"id\":\"" + req_id + "\",\"object\":\"text_completion\",\"created\":" +
+                        std::to_string(created) + ",\"model\":\"" + esc_model +
+                        "\",\"choices\":[{\"text\":\"" + json_escape(t) + "\",\"index\":0,\"finish_reason\":null}]}\n\n";
+                    if (!send_chunk(fd, chunk)) return false;
+                }
+                break;
+            }
+        }
+        char fin[512];
+        snprintf(fin, sizeof(fin),
+            "data: {\"id\":\"%s\",\"object\":\"text_completion\",\"created\":%lld,\"model\":\"%s\","
+            "\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":\"%s\"}],"
+            "\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u,"
+            "\"prompt_tokens_details\":{\"cached_tokens\":%u}}}\n\n"
+            "data: [DONE]\n\n",
+            req_id.c_str(), created, esc_model.c_str(), finish_reason, pt, gt, pt + gt, ct);
+        if (!send_chunk(fd, std::string(fin))) return false;
+        return send_chunk_end(fd);
+    }
+
+    std::string text_acc;
+    StreamEvent ev;
+    while (greq->pop_event(ev)) {
+        pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
+        if (ev.type == StreamEvent::TOKENS) {
+            bool hit_stop = false;
+            for (int i = 0; i < ev.n_toks; ++i) {
+                std::string d = detok.push_bytes(sc->detok->bytes_of(ev.toks[i]));
+                if (!d.empty()) {
+                    text_acc.append(d);
+                    for (const auto& st : greq->stop_strings) {
+                        if (text_acc.size() >= st.size() &&
+                            text_acc.compare(text_acc.size() - st.size(), st.size(), st) == 0) {
+                            greq->cancelled.store(true);
+                            hit_stop = true;
+                            break;
+                        }
+                    }
+                    if (hit_stop) break;
+                }
+            }
+            if (hit_stop) { finish_reason = "stop"; break; }
+        } else {
+            finish_reason = ev.finish_length ? "length" : "stop";
+            text_acc.append(detok.flush());
+            break;
+        }
+    }
+    std::string body;
+    body.reserve(text_acc.size() + 384);
+    body.append("{\"id\":\"").append(req_id).append("\",\"object\":\"text_completion\",\"created\":")
+        .append(std::to_string(created)).append(",\"model\":\"").append(esc_model)
+        .append("\",\"choices\":[{\"text\":\"").append(json_escape(text_acc))
+        .append("\",\"index\":0,\"finish_reason\":\"").append(finish_reason)
+        .append("\"}],\"usage\":{\"prompt_tokens\":").append(std::to_string(pt))
+        .append(",\"completion_tokens\":").append(std::to_string(gt))
+        .append(",\"total_tokens\":").append(std::to_string(pt + gt))
+        .append(",\"prompt_tokens_details\":{\"cached_tokens\":").append(std::to_string(ct)).append("}}}");
+    return send_http_json(fd, 200, "OK", body, req.keep_alive);
+}
+
 static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req) {
-    ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, true);
+    ParsedPrompt pp;
+    {
+        NativeEngineWorker::TokGuard tg(sc->worker);
+        pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
+    }
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
@@ -1188,6 +1521,8 @@ static void handle_client(int fd, ServerCtx* sc) {
             ok = send_http_json(fd, 200, "OK", make_models_json(sc), req.keep_alive);
         } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
             ok = handle_openai_chat(fd, sc, req);
+        } else if (req.method == "POST" && req.path == "/v1/completions") {
+            ok = handle_openai_completions(fd, sc, req);
         } else if (req.method == "POST" && req.path == "/v1/messages") {
             ok = handle_anthropic_messages(fd, sc, req);
         } else {
@@ -1221,6 +1556,7 @@ int main(int argc, char** argv) {
 
     std::string home = std::getenv("HOME") ? std::getenv("HOME") : ".";
     std::string def_model = home + "/apps/ai/models/xiaomi/MiMo-V2.6-Flash-MOPD";
+    if (access(def_model.c_str(), R_OK) != 0) def_model = "/Users/Shared/ai/models/xiaomi/MiMo-V2.6-Flash-MOPD";
     if (access(def_model.c_str(), R_OK) != 0) def_model = home + "/models/XiaomiMiMo/MiMo-V2.6-Flash-MOPD";
 
     std::string model_dir  = get_env2("MODEL_DIR", "MIMO_FLASH_MODEL_DIR", def_model.c_str());
@@ -1228,7 +1564,7 @@ int main(int argc, char** argv) {
     std::string host       = get_env2("HOST", "MIMO_FLASH_HOST", "0.0.0.0");
     int port               = std::atoi(get_env2("PORT", "MIMO_FLASH_PORT", "8099").c_str());
     uint32_t max_ctx       = (uint32_t)std::atoi(get_env2("MAX_CTX", "MIMO_FLASH_MAX_CTX", "32768").c_str());
-    uint32_t slots         = (uint32_t)std::atoi(get_env2("SLOTS", "MIMO_FLASH_SLOTS", "8").c_str());
+    uint32_t slots         = (uint32_t)std::atoi(get_env2("SLOTS", "MIMO_FLASH_SLOTS", "16").c_str());
     bool load_dflash       = (std::atoi(get_env2("MIMO_NO_DFLASH", "NO_DFLASH", "0").c_str()) == 0);
     std::string metallib;
     std::string repo_dir   = ".";
