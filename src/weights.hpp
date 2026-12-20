@@ -140,6 +140,8 @@ struct Q8Linear {
     bool is_q4 = false;
 };
 
+#include <arm_neon.h>
+
 static inline uint16_t f32_to_fp16(float f) {
     __fp16 h = (__fp16)f;
     uint16_t u;
@@ -151,33 +153,41 @@ static inline void quantize_bf16_to_q4_0_rows(
     const uint16_t* src_bf16, uint8_t* dst_w, uint16_t* dst_s,
     size_t row_start, size_t row_end, size_t K
 ) {
-    size_t kg = K >> 5;
-    size_t kb = K >> 1;
+    const size_t kg = K >> 5;
+    const size_t kb = K >> 1;
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+    const int32x4_t vmin_q = vdupq_n_s32(-8);
+    const int32x4_t vmax_q = vdupq_n_s32(7);
+    const int32x4_t voff_q = vdupq_n_s32(8);
     for (size_t r = row_start; r < row_end; ++r) {
         const uint16_t* row = src_bf16 + r * K;
         uint8_t* wp = dst_w + r * kb;
         uint16_t* sp = dst_s + r * kg;
         for (size_t g = 0; g < kg; ++g) {
             const uint16_t* blk = row + g * 32;
-            float max_pos = 0.0f, min_neg = 0.0f;
-            float vals[32];
-            for (int i = 0; i < 32; ++i) {
-                float v = bf16_to_f32(blk[i]);
-                vals[i] = v;
-                if (v > max_pos) max_pos = v;
-                if (v < min_neg) min_neg = v;
+            float32x4_t v[8];
+            float32x4_t vmax = vzero, vmin = vzero;
+            for (int j = 0; j < 8; ++j) {
+                v[j] = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(blk + j * 4), 16));
+                vmax = vmaxq_f32(vmax, v[j]);
+                vmin = vminq_f32(vmin, v[j]);
             }
-            float sc = std::max(max_pos / 7.0f, -min_neg / 8.0f);
-            float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+            const float max_pos = vmaxvq_f32(vmax);
+            const float min_neg = vminvq_f32(vmin);
+            const float sc = std::max(max_pos / 7.0f, -min_neg / 8.0f);
+            const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
             sp[g] = f32_to_fp16(sc);
+            const float32x4_t vinv = vdupq_n_f32(inv_sc);
             uint8_t* wblk = wp + g * 16;
-            // Split-nibble SIMD layout per 8 elements: bytes[0..3] lo=elems 0..3, hi=elems 4..7 (Zero-LUT half4 unpack!)
+            // Split-nibble SIMD layout per 8 elements: bytes[0..3] lo=elems 0..3, hi=elems 4..7 (bit-exact!)
             for (int s = 0; s < 4; ++s) {
-                for (int j = 0; j < 4; ++j) {
-                    int q0 = std::max(-8, std::min(7, (int)std::lrintf(vals[s * 8 + j] * inv_sc)));
-                    int q1 = std::max(-8, std::min(7, (int)std::lrintf(vals[s * 8 + j + 4] * inv_sc)));
-                    wblk[s * 4 + j] = (uint8_t)((q0 + 8) | ((q1 + 8) << 4));
-                }
+                int32x4_t q0 = vaddq_s32(vmaxq_s32(vmin_q, vminq_s32(vmax_q, vcvtnq_s32_f32(vmulq_f32(v[s * 2 + 0], vinv)))), voff_q);
+                int32x4_t q1 = vaddq_s32(vmaxq_s32(vmin_q, vminq_s32(vmax_q, vcvtnq_s32_f32(vmulq_f32(v[s * 2 + 1], vinv)))), voff_q);
+                uint32x4_t pk = vorrq_u32(vreinterpretq_u32_s32(q0), vshlq_n_u32(vreinterpretq_u32_s32(q1), 4));
+                wblk[s * 4 + 0] = (uint8_t)vgetq_lane_u32(pk, 0);
+                wblk[s * 4 + 1] = (uint8_t)vgetq_lane_u32(pk, 1);
+                wblk[s * 4 + 2] = (uint8_t)vgetq_lane_u32(pk, 2);
+                wblk[s * 4 + 3] = (uint8_t)vgetq_lane_u32(pk, 3);
             }
         }
     }
@@ -187,28 +197,32 @@ static inline void quantize_bf16_to_q8_0_rows(
     const uint16_t* src_bf16, int8_t* dst_w, uint16_t* dst_s,
     size_t row_start, size_t row_end, size_t K
 ) {
-    size_t kg = K >> 5;
+    const size_t kg = K >> 5;
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+    const int32x4_t vmin_q = vdupq_n_s32(-127);
+    const int32x4_t vmax_q = vdupq_n_s32(127);
     for (size_t r = row_start; r < row_end; ++r) {
         const uint16_t* row = src_bf16 + r * K;
         int8_t* wp = dst_w + r * K;
         uint16_t* sp = dst_s + r * kg;
         for (size_t g = 0; g < kg; ++g) {
             const uint16_t* blk = row + g * 32;
-            float amax = 0.0f;
-            float vals[32];
-            for (int i = 0; i < 32; ++i) {
-                float v = bf16_to_f32(blk[i]);
-                vals[i] = v;
-                float av = std::fabs(v);
-                if (av > amax) amax = av;
+            float32x4_t v[8];
+            float32x4_t vamax = vzero;
+            for (int j = 0; j < 8; ++j) {
+                v[j] = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(blk + j * 4), 16));
+                vamax = vmaxq_f32(vamax, vabsq_f32(v[j]));
             }
-            float sc = amax / 127.0f;
-            float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+            const float sc = vmaxvq_f32(vamax) / 127.0f;
+            const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
             sp[g] = f32_to_fp16(sc);
+            const float32x4_t vinv = vdupq_n_f32(inv_sc);
             int8_t* wblk = wp + g * 32;
-            for (int i = 0; i < 32; ++i) {
-                int q = (int)std::lrintf(vals[i] * inv_sc);
-                wblk[i] = (int8_t)std::max(-127, std::min(127, q));
+            for (int j = 0; j < 8; j += 2) {
+                int32x4_t q0 = vmaxq_s32(vmin_q, vminq_s32(vmax_q, vcvtnq_s32_f32(vmulq_f32(v[j + 0], vinv))));
+                int32x4_t q1 = vmaxq_s32(vmin_q, vminq_s32(vmax_q, vcvtnq_s32_f32(vmulq_f32(v[j + 1], vinv))));
+                int16x8_t q16 = vcombine_s16(vmovn_s32(q0), vmovn_s32(q1));
+                vst1_s8(wblk + j * 4, vmovn_s16(q16));
             }
         }
     }

@@ -8,7 +8,7 @@ cd "$DIR"
 HOST="${HOST:-${MIMO_FLASH_HOST:-0.0.0.0}}"
 PORT="${PORT:-${MIMO_FLASH_PORT:-8099}}"
 MAX_CTX="${MAX_CTX:-${MIMO_FLASH_MAX_CTX:-32768}}"
-SLOTS="${SLOTS:-${MIMO_FLASH_SLOTS:-16}}"
+SLOTS="${SLOTS:-${MIMO_FLASH_SLOTS:-32}}"
 DEFAULT_MODEL_DIR="$HOME/apps/ai/models/xiaomi/MiMo-V2.6-Flash-MOPD"
 [[ ! -d "$DEFAULT_MODEL_DIR" ]] && DEFAULT_MODEL_DIR="/Users/Shared/ai/models/xiaomi/MiMo-V2.6-Flash-MOPD"
 [[ ! -d "$DEFAULT_MODEL_DIR" ]] && DEFAULT_MODEL_DIR="$HOME/models/XiaomiMiMo/MiMo-V2.6-Flash-MOPD"
@@ -104,7 +104,18 @@ cmd_start() {
     echo "Creating .venv with uv..."
     (cd "$DIR" && uv sync)
   fi
+  need_build=0
   if [[ ! -f "$DIR/build/mimo-flash-http" || ! -f "$DIR/build/mimo.metallib" ]]; then
+    need_build=1
+  else
+    for f in "$DIR"/metal/*.metal "$DIR"/src/*.hpp "$DIR"/src/*.cpp "$DIR"/native/*.mm "$DIR"/native/*.h; do
+      if [[ "$f" -nt "$DIR/build/mimo-flash-http" || "$f" -nt "$DIR/build/mimo.metallib" ]]; then
+        need_build=1
+        break
+      fi
+    done
+  fi
+  if [[ "$need_build" == "1" ]]; then
     (cd "$DIR" && make -j4)
   fi
   extra_args=()
@@ -118,7 +129,7 @@ cmd_start() {
       ${extra_args[@]+"${extra_args[@]}"} \
       </dev/null >>"$LOG_FILE" 2>&1 &
   else
-    nohup caffeinate -dims "$DIR/build/mimo-flash-http" \
+    nohup taskpolicy -a -t 0 -l 0 caffeinate -dims "$DIR/build/mimo-flash-http" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --model-name "$MODEL_NAME" \

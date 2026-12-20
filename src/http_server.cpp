@@ -262,7 +262,7 @@ public:
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[16] = {};
+    int32_t toks[64] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -435,7 +435,7 @@ public:
                 // Move 37 Zero-Penalty TokGuard: c1 waits 0.00ms (in_flight_tok==0);
                 // simultaneous c4/c8/c16 bursts wait ONLY until concurrent tokenizers finish (max 25ms)!
                 if (in_flight_tok.load(std::memory_order_acquire) > 0 && pending.size() < free_slots.size()) {
-                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
                     pend_cv.wait_until(lk, deadline, [&]() {
                         return (in_flight_tok.load(std::memory_order_acquire) == 0) ||
                                pending.size() >= free_slots.size() || stop_flag.load();
@@ -470,7 +470,7 @@ public:
             while (ci < cold_q.size()) {
                 size_t cj = ci;
                 uint32_t sum_toks = 0u;
-                const uint32_t lim_toks = eng->dflash_enabled() ? MimoEngine::DFLASH_RING : MimoEngine::PREFILL_CHUNK;
+                const uint32_t lim_toks = eng->dflash_enabled() ? MimoEngine::DFLASH_CAP : MimoEngine::PREFILL_CHUNK;
                 while (cj < cold_q.size() && (cj - ci) < free_slots.size()) {
                     uint32_t pl = (uint32_t)cold_q[cj]->prompt_ids.size();
                     if (cj > ci && sum_toks + pl > lim_toks) break;
@@ -539,11 +539,13 @@ public:
                 ci = cj;
             }
 
-            // 2. Solo cached / long prefill
+            // 2. Solo cached / long prefill (pick_best_slot routes warm follow-ups to the live Zero-Copy KV slot!)
             for (auto& req : solo_q) {
                 if (free_slots.empty()) break;
-                int sid = free_slots.front();
-                free_slots.erase(free_slots.begin());
+                int sid = eng->pick_best_slot(free_slots, req->prompt_ids);
+                auto it_fs = std::find(free_slots.begin(), free_slots.end(), sid);
+                if (it_fs != free_slots.end()) free_slots.erase(it_fs);
+                else { sid = free_slots.front(); free_slots.erase(free_slots.begin()); }
                 uint32_t cached = 0;
                 double pf_ms = 0.0;
                 uint32_t plen = (uint32_t)req->prompt_ids.size();
@@ -619,14 +621,14 @@ public:
                     free_slots.push_back(sid);
                     continue;
                 }
-                int32_t out_buf[16];
+                int32_t out_buf[64];
                 int n_em = 0;
                 if (eng->dflash_enabled() && !sl.df_bypassed && rem >= 2 && (eng->seq_len(sid) + 16u < eng->max_ctx())) {
                     std::vector<int32_t> em;
-                    em.reserve(16);
+                    em.reserve(64);
                     sl.anchor_tok = eng->dflash_step_slot(
                         sid, sl.anchor_tok, sl.req->temperature, sl.req->top_k, sl.req->top_p, sl.rng, em);
-                    n_em = std::min<int>((int)em.size(), 16);
+                    n_em = std::min<int>((int)em.size(), 64);
                     for (int i = 0; i < n_em; ++i) out_buf[i] = em[i];
                 } else {
                     int32_t nxt = 0;
@@ -1571,7 +1573,7 @@ int main(int argc, char** argv) {
     std::string host       = get_env2("HOST", "MIMO_FLASH_HOST", "0.0.0.0");
     int port               = std::atoi(get_env2("PORT", "MIMO_FLASH_PORT", "8099").c_str());
     uint32_t max_ctx       = (uint32_t)std::atoi(get_env2("MAX_CTX", "MIMO_FLASH_MAX_CTX", "32768").c_str());
-    uint32_t slots         = (uint32_t)std::atoi(get_env2("SLOTS", "MIMO_FLASH_SLOTS", "16").c_str());
+    uint32_t slots         = (uint32_t)std::atoi(get_env2("SLOTS", "MIMO_FLASH_SLOTS", "32").c_str());
     bool load_dflash       = (std::atoi(get_env2("MIMO_NO_DFLASH", "NO_DFLASH", "0").c_str()) == 0);
     std::string metallib;
     std::string repo_dir   = ".";

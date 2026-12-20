@@ -111,7 +111,7 @@ MMContext* mm_init(const char* metallib_path) {
                             metallib_path, metalDir.UTF8String);
                     return nullptr;
                 }
-                NSArray<NSString*>* names = @[@"kernels_mimo.metal", @"kernels_prefill.metal", @"kernels_r4.metal", @"kernels_r5.metal", @"kernels_r6.metal"];
+                NSArray<NSString*>* names = @[@"kernels_mimo.metal", @"kernels_prefill.metal", @"kernels_r4.metal", @"kernels_r5.metal", @"kernels_r6.metal", @"kernels_r7.metal"];
                 NSMutableArray<NSString*>* activeFiles = [NSMutableArray array];
                 for (NSString* nm in names) {
                     NSString* fp = [metalDir stringByAppendingPathComponent:nm];

@@ -465,11 +465,11 @@ kernel void gemm_fp8_seg128_r4(
     for (short i = 0; i < 16; ++i) { c0_acc[i] = 0.0f; c1_acc[i] = 0.0f; }
 
     for (uint kb = 0u; kb < p.K; kb += 128u) {
+        const float sc = valid_w ? s_row[kb >> 7] : 0.0f;
+        const uint4 v0 = valid_w ? *(device const uint4*)(w_row + kb) : uint4(0u);
+        const uint4 v1 = valid_w ? *(device const uint4*)(w_row + kb + 16u) : uint4(0u);
         if (kb > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
         if (valid_w) {
-            const float sc = s_row[kb >> 7];
-            const uint4 v0 = *(device const uint4*)(w_row + kb);
-            const uint4 v1 = *(device const uint4*)(w_row + kb + 16u);
             wdst[0] = bfloat4(r4_fp8_lut4(v0.x) * sc);
             wdst[1] = bfloat4(r4_fp8_lut4(v0.y) * sc);
             wdst[2] = bfloat4(r4_fp8_lut4(v0.z) * sc);

@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
     bool ab_r3 = false;
     bool sweep_r5 = false;
     bool sweep_r6 = false;
+    bool bench_r7 = false;
     int max_new = 128;
     std::vector<int32_t> prompt;
 
@@ -31,6 +32,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--ab-r3") == 0) ab_r3 = true;
         else if (std::strcmp(argv[i], "--sweep-r5") == 0) sweep_r5 = true;
         else if (std::strcmp(argv[i], "--sweep-r6") == 0) sweep_r6 = true;
+        else if (std::strcmp(argv[i], "--bench-r7") == 0) bench_r7 = true;
         else if (std::strcmp(argv[i], "--max-new") == 0 && i + 1 < argc) max_new = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) {
             std::string s = argv[++i];
@@ -46,12 +48,158 @@ int main(int argc, char** argv) {
     if (prompt.empty()) prompt = {151644, 872, 198, 9707, 151645, 198, 151644, 77091, 198};
 
     mimo::MimoEngine eng;
-    uint32_t req_slots = (sweep_r5 || sweep_r6) ? 16u : ((test_c4 || ab_r3) ? 4u : 1u);
+    uint32_t req_slots = (sweep_r5 || sweep_r6) ? 16u : (bench_r7 ? 32u : ((test_c4 || ab_r3) ? 4u : 1u));
     if (!eng.init(model_dir, metallib, 32768, use_dflash, req_slots)) {
         fprintf(stderr, "Init failed\n");
         return 1;
     }
     eng.set_dflash_enabled(use_dflash);
+
+    if (bench_r7) {
+        std::vector<std::vector<int32_t>> base_prompts = {
+            {151644, 872, 198, 9707, 151645, 198, 151644, 77091, 198},
+            {151644, 872, 198, 3838, 374, 220, 16, 22, 353, 220, 17, 18, 30, 151645, 198, 151644, 77091, 198},
+            {151644, 872, 198, 7985, 264, 13027, 729, 369, 24098, 13, 151645, 198, 151644, 77091, 198},
+            {151644, 872, 198, 16560, 1246, 264, 650, 742, 4299, 13, 151645, 198, 151644, 77091, 198},
+        };
+        auto chk = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+            for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) if (a[i] != b[i]) return (int)i;
+            return (a.size() == b.size()) ? -1 : (int)std::min(a.size(), b.size());
+        };
+        printf("=== 1. R7 Exact c1 Parity (4/4 AR == DFlash) ===\n");
+        int ex_c1 = 0; double sum_c1 = 0.0;
+        for (int pi = 0; pi < 4; ++pi) {
+            auto run1 = [&](bool df, double* tps_o) {
+                eng.invalidate_slot_cache(0); eng.reset_slot(0); eng.set_dflash_enabled(df); eng.reset_dflash_stats();
+                uint64_t r = 42; uint32_t c = 0; double pm = 0;
+                int32_t t = eng.prefill_slot_cached(0, base_prompts[pi], df, 0.0f, 0, 1.0f, r, &c, &pm);
+                std::vector<int32_t> o; o.push_back(t);
+                auto t0 = std::chrono::steady_clock::now();
+                while ((int)o.size() < max_new) {
+                    if (df && (int)o.size() + 1 < max_new) {
+                        std::vector<int32_t> em;
+                        t = eng.dflash_step_slot(0, t, 0.0f, 0, 1.0f, r, em);
+                        for (int32_t x : em) { o.push_back(x); if ((int)o.size() >= max_new) break; }
+                    } else {
+                        int32_t sid = 0; eng.forward_batch_decode(&sid, &t, 1u, &t); o.push_back(t);
+                    }
+                }
+                *tps_o = (double)(o.size() - 1) / std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                return o;
+            };
+            double t_ar = 0, t_df = 0;
+            auto ra = run1(false, &t_ar);
+            auto rd = run1(true,  &t_df);
+            int d = chk(ra, rd);
+            if (d == -1) ++ex_c1;
+            sum_c1 += t_df;
+            printf("  [c1 P%d] AR=%.2f | DF=%.2f | par=%d\n", pi, t_ar, t_df, d);
+        }
+        printf("  -> c1 SUMMARY: mean=%.2f tok/s | %d/4 EXACT\n", sum_c1 / 4.0, ex_c1);
+
+        auto run_cn = [&](uint32_t N, bool df, uint32_t max_m, bool fixed_m, const char* lbl) {
+            eng.set_dflash_enabled(df);
+            eng.set_batch_max_m(max_m, fixed_m);
+            eng.reset_dflash_stats();
+            std::vector<const std::vector<int32_t>*> ptrs(N);
+            int32_t sids[32] = {}, anchors[32] = {}, top_ks[32] = {};
+            float temps[32] = {}, top_ps[32];
+            uint64_t rngs[32] = {};
+            for (uint32_t i = 0; i < N; ++i) {
+                eng.invalidate_slot_cache((int)i);
+                sids[i] = (int32_t)i; ptrs[i] = &base_prompts[i % 4u];
+                temps[i] = 0.0f; top_ks[i] = 0; top_ps[i] = 1.0f; rngs[i] = 42u + i;
+            }
+            double pf_ms = 0.0;
+            bool ok = eng.prefill_batch_cold(sids, ptrs, df, temps, top_ks, top_ps, rngs, anchors, &pf_ms);
+            std::vector<std::vector<int32_t>> outs(N);
+            for (uint32_t i = 0; i < N; ++i) outs[i].push_back(anchors[i]);
+            auto t0 = std::chrono::steady_clock::now();
+            int total_em = 0;
+            while (true) {
+                int32_t act_idx[32], a_sids[32], a_in[32], a_tk[32];
+                float a_t[32], a_tp[32]; uint64_t a_r[32];
+                uint32_t n_act = 0;
+                for (uint32_t i = 0; i < N; ++i) {
+                    if ((int)outs[i].size() < max_new) {
+                        act_idx[n_act] = (int32_t)i; a_sids[n_act] = (int32_t)i; a_in[n_act] = anchors[i];
+                        a_t[n_act] = 0.0f; a_tk[n_act] = 0; a_tp[n_act] = 1.0f; a_r[n_act] = rngs[i];
+                        ++n_act;
+                    }
+                }
+                if (n_act == 0) break;
+                if (df && n_act == 1u) {
+                    int idx = act_idx[0]; std::vector<int32_t> em;
+                    anchors[idx] = eng.dflash_step_slot(idx, anchors[idx], 0.0f, 0, 1.0f, rngs[idx], em);
+                    for (int32_t x : em) if ((int)outs[idx].size() < max_new) { outs[idx].push_back(x); ++total_em; }
+                } else if (df) {
+                    int32_t em[32 * 8] = {}, cnts[32] = {}, new_a[32] = {};
+                    eng.dflash_batch_step_k(a_sids, a_in, a_t, a_tk, a_tp, a_r, n_act, em, cnts, new_a);
+                    for (uint32_t k = 0; k < n_act; ++k) {
+                        int idx = act_idx[k]; anchors[idx] = new_a[k]; rngs[idx] = a_r[k];
+                        for (int j = 0; j < cnts[k]; ++j)
+                            if ((int)outs[idx].size() < max_new) { outs[idx].push_back(em[k * 8 + j]); ++total_em; }
+                    }
+                } else {
+                    int32_t nxt[32] = {};
+                    eng.forward_batch_decode(a_sids, a_in, n_act, nxt);
+                    for (uint32_t k = 0; k < n_act; ++k) {
+                        int idx = act_idx[k]; anchors[idx] = nxt[k];
+                        if ((int)outs[idx].size() < max_new) { outs[idx].push_back(nxt[k]); ++total_em; }
+                    }
+                }
+            }
+            double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const auto& st = eng.dflash_stats();
+            printf("  [R7 %-20s] pf_ok=%d pf=%5.1fms | dec=%6.2f agg tok/s | cyc=%3llu acc=%4.1f%%\n",
+                   lbl, ok ? 1 : 0, pf_ms, (double)total_em / s, (unsigned long long)st.cycles,
+                   st.proposed ? 100.0 * st.accepted / st.proposed : 0.0);
+            fflush(stdout);
+            return outs;
+        };
+
+        printf("\n=== 2. R7 Exact c4 M=8 Parity + c4/c8/c16/c32 Sweep ===\n");
+        auto ref_c4 = run_cn(4u, false, 8u, true, "c4_AR_ref");
+        auto df8_c4 = run_cn(4u, true,  8u, true, "c4_DF_M8");
+        int ex_c4 = 0;
+        for (int i = 0; i < 4; ++i) if (chk(ref_c4[i], df8_c4[i]) == -1) ++ex_c4;
+        printf("  -> c4 M=8 Parity: %d/4 EXACT\n", ex_c4);
+        run_cn(4u,  true, 24u,  false, "c4_DF_auto");
+        run_cn(8u,  true, 40u,  false, "c8_DF_auto");
+        run_cn(16u, true, 64u,  true,  "c16_DF_M64");
+        run_cn(32u, false, 32u, true,  "c32_AR");
+        run_cn(32u, true, 64u,  true,  "c32_DF_M64");
+        run_cn(32u, true, 96u,  true,  "c32_DF_M96");
+        run_cn(32u, true, 128u, true,  "c32_DF_M128");
+
+        printf("\n=== 3. R7 Prefill 4K & 16K Cold + Zero-Copy Same-Slot Warm ===\n");
+        std::vector<int32_t> p4k(4100), p16k(16387);
+        for (size_t i = 0; i < p4k.size(); ++i)  p4k[i]  = 1000 + (int32_t)((i * 2654435761u >> 16) % 40000u);
+        for (size_t i = 0; i < p16k.size(); ++i) p16k[i] = 1000 + (int32_t)((i * 2654435761u >> 16) % 40000u);
+        uint64_t r0 = 42; uint32_t c0 = 0; double pm = 0;
+        eng.invalidate_slot_cache(0); eng.reset_slot(0);
+        int32_t t4 = eng.prefill_slot_cached(0, p4k, true, 0.0f, 0, 1.0f, r0, &c0, &pm);
+        double pf4 = pm;
+        std::vector<int32_t> p4k_w = p4k;
+        for (size_t j = p4k_w.size() - 17; j < p4k_w.size(); ++j) p4k_w[j] = 500 + (int32_t)j;
+        uint32_t cw4 = 0; double pmw4 = 0;
+        eng.reset_slot(0);
+        int32_t t4w = eng.prefill_slot_cached(0, p4k_w, true, 0.0f, 0, 1.0f, r0, &cw4, &pmw4);
+
+        eng.invalidate_slot_cache(0); eng.reset_slot(0);
+        int32_t t16 = eng.prefill_slot_cached(0, p16k, true, 0.0f, 0, 1.0f, r0, &c0, &pm);
+        double pf16 = pm;
+        std::vector<int32_t> p16k_w = p16k;
+        for (size_t j = p16k_w.size() - 20; j < p16k_w.size(); ++j) p16k_w[j] = 500 + (int32_t)j;
+        uint32_t cw16 = 0; double pmw16 = 0;
+        eng.reset_slot(0);
+        int32_t t16w = eng.prefill_slot_cached(0, p16k_w, true, 0.0f, 0, 1.0f, r0, &cw16, &pmw16);
+        printf("  [PF R7] 4K: tok=%d %.1fms (%.1f tok/s) warm=%.1fms(c=%u,t=%d) | 16K: tok=%d %.1fms (%.1f tok/s) warm=%.1fms(c=%u,t=%d)\n",
+               t4, pf4, 4100.0*1000.0/pf4, pmw4, cw4, t4w,
+               t16, pf16, 16387.0*1000.0/pf16, pmw16, cw16, t16w);
+        fflush(stdout);
+        return 0;
+    }
 
     if (sweep_r5) {
         std::vector<std::vector<int32_t>> base_prompts = {

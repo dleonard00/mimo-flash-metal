@@ -47,8 +47,8 @@ kernel void mimo_gqa_prefill_full_bk128_r5(
     const uint q_cnt = min(32u, p.B - qb0);
     const uint kvh = h / (p.q_heads / p.kv_heads);
 
-    threadgroup float  smS[32][128]; // 16 KB
-    threadgroup bfloat smP[32][128]; // 8 KB (disjoint -> ONLY 2 barriers/128-key tile!)
+    threadgroup float  smS[32][132]; // 16.5 KiB (padded +4 -> zero bank conflicts!)
+    threadgroup bfloat smP[32][128]; // 8 KiB (disjoint -> ONLY 2 barriers/128-key tile!)
     threadgroup float  sm_m[32];
     threadgroup float  sm_l[32];
     threadgroup float  sm_alpha[32];
@@ -105,12 +105,12 @@ kernel void mimo_gqa_prefill_full_bk128_r5(
             const float row_max = simd_max(max(max(s0, s1), max(s2, s3)));
             const float m_old = sm_m[rr];
             const float m_new = max(m_old, row_max);
-            const float alpha = (m_old == -INFINITY) ? 0.0f : ((m_new == m_old) ? 1.0f : exp2(m_old - m_new));
-            if (alpha != 1.0f) local_changed = 1u;
-            const float p0 = exp2(s0 - m_new);
-            const float p1 = exp2(s1 - m_new);
-            const float p2 = exp2(s2 - m_new);
-            const float p3 = exp2(s3 - m_new);
+            const float alpha = (m_old == -INFINITY) ? 0.0f : ((m_new == m_old) ? 1.0f : fast::exp2(m_old - m_new));
+            if (alpha != 1.0f && k0 > 0u) local_changed = 1u;
+            const float p0 = fast::exp2(s0 - m_new);
+            const float p1 = fast::exp2(s1 - m_new);
+            const float p2 = fast::exp2(s2 - m_new);
+            const float p3 = fast::exp2(s3 - m_new);
             const float p_sum = simd_sum((p0 + p1) + (p2 + p3));
             smP[rr][lane]       = (bfloat)p0;
             smP[rr][lane + 32u] = (bfloat)p1;
@@ -166,11 +166,11 @@ kernel void mimo_gqa_prefill_full_bk128_r5(
             const float row_max = simd_max(max(max(s0, s1), max(s2, s3)));
             const float m_old = sm_m[rr];
             const float m_new = max(m_old, row_max);
-            const float alpha = (m_old == -INFINITY) ? 0.0f : exp2(m_old - m_new);
-            const float p0 = v0 ? exp2(s0 - m_new) : 0.0f;
-            const float p1 = v1 ? exp2(s1 - m_new) : 0.0f;
-            const float p2 = v2 ? exp2(s2 - m_new) : 0.0f;
-            const float p3 = v3 ? exp2(s3 - m_new) : 0.0f;
+            const float alpha = (m_old == -INFINITY) ? 0.0f : fast::exp2(m_old - m_new);
+            const float p0 = v0 ? fast::exp2(s0 - m_new) : 0.0f;
+            const float p1 = v1 ? fast::exp2(s1 - m_new) : 0.0f;
+            const float p2 = v2 ? fast::exp2(s2 - m_new) : 0.0f;
+            const float p3 = v3 ? fast::exp2(s3 - m_new) : 0.0f;
             const float p_sum = simd_sum((p0 + p1) + (p2 + p3));
             smP[rr][c0] = (bfloat)p0; smP[rr][c1] = (bfloat)p1;
             smP[rr][c2] = (bfloat)p2; smP[rr][c3] = (bfloat)p3;
@@ -241,7 +241,7 @@ kernel void mimo_gqa_prefill_full_splitkv_bk128_r5(
     const uint q_cnt = min(32u, p.B - qb0);
     const uint kvh = h / (p.q_heads / p.kv_heads);
 
-    threadgroup float  smS[32][128];
+    threadgroup float  smS[32][132];
     threadgroup bfloat smP[32][128];
     threadgroup float  sm_m[32];
     threadgroup float  sm_l[32];
@@ -303,10 +303,10 @@ kernel void mimo_gqa_prefill_full_splitkv_bk128_r5(
             const float row_max = simd_max(max(max(s0, s1), max(s2, s3)));
             const float m_old = sm_m[rr];
             const float m_new = max(m_old, row_max);
-            const float alpha = (m_old == -INFINITY) ? 0.0f : ((m_new == m_old) ? 1.0f : exp2(m_old - m_new));
+            const float alpha = (m_old == -INFINITY) ? 0.0f : ((m_new == m_old) ? 1.0f : fast::exp2(m_old - m_new));
             if (alpha != 1.0f && k0 > k_start) local_changed = 1u;
-            const float p0 = exp2(s0 - m_new), p1 = exp2(s1 - m_new);
-            const float p2 = exp2(s2 - m_new), p3 = exp2(s3 - m_new);
+            const float p0 = fast::exp2(s0 - m_new), p1 = fast::exp2(s1 - m_new);
+            const float p2 = fast::exp2(s2 - m_new), p3 = fast::exp2(s3 - m_new);
             const float p_sum = simd_sum((p0 + p1) + (p2 + p3));
             smP[rr][lane] = (bfloat)p0; smP[rr][lane + 32u] = (bfloat)p1;
             smP[rr][lane + 64u] = (bfloat)p2; smP[rr][lane + 96u] = (bfloat)p3;
@@ -356,11 +356,11 @@ kernel void mimo_gqa_prefill_full_splitkv_bk128_r5(
             const float row_max = simd_max(max(max(s0, s1), max(s2, s3)));
             const float m_old = sm_m[rr];
             const float m_new = max(m_old, row_max);
-            const float alpha = (m_old == -INFINITY) ? 0.0f : ((m_new == m_old) ? 1.0f : exp2(m_old - m_new));
-            const float p0 = v0 ? exp2(s0 - m_new) : 0.0f;
-            const float p1 = v1 ? exp2(s1 - m_new) : 0.0f;
-            const float p2 = v2 ? exp2(s2 - m_new) : 0.0f;
-            const float p3 = v3 ? exp2(s3 - m_new) : 0.0f;
+            const float alpha = (m_old == -INFINITY) ? 0.0f : ((m_new == m_old) ? 1.0f : fast::exp2(m_old - m_new));
+            const float p0 = v0 ? fast::exp2(s0 - m_new) : 0.0f;
+            const float p1 = v1 ? fast::exp2(s1 - m_new) : 0.0f;
+            const float p2 = v2 ? fast::exp2(s2 - m_new) : 0.0f;
+            const float p3 = v3 ? fast::exp2(s3 - m_new) : 0.0f;
             const float p_sum = simd_sum((p0 + p1) + (p2 + p3));
             smP[rr][c0] = (bfloat)p0; smP[rr][c1] = (bfloat)p1;
             smP[rr][c2] = (bfloat)p2; smP[rr][c3] = (bfloat)p3;

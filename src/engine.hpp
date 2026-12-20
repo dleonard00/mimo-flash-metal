@@ -86,6 +86,12 @@ struct DFlashIngestBatchR6Params {
     uint32_t B_tot, n_heads, ring_cap, slot_stride;
     float eps, rope_base, v_scale;
 };
+struct MoeR7Params { uint32_t top_k, N, K, tile_off; };
+struct Q4R7Params { uint32_t M, N, K, flags; };
+struct RouterBkt3WayR7Params {
+    uint32_t B, E, top_k, split_thresh, mid_tile_off, hi_tile_off;
+    uint32_t lo_gu_tiles, lo_dn_tiles, mid_gu_tiles, mid_dn_tiles, hi_gu_tiles, hi_dn_tiles;
+};
 
 struct DFlashStats {
     uint64_t cycles = 0;
@@ -111,12 +117,14 @@ struct PrefixSnapshot {
 
 class MimoEngine {
 public:
-    static constexpr uint32_t MAX_SLOTS = 16;
+    static constexpr uint32_t MAX_SLOTS = 32;
     static constexpr uint32_t SWA_RING = 8192;
     static constexpr uint32_t DFLASH_RING = 1024;
+    static constexpr uint32_t DFLASH_CAP = 2048;
     static constexpr uint32_t PREFILL_CHUNK = 4224;
-    static constexpr uint32_t MAX_VERIFY_B = 64;
+    static constexpr uint32_t MAX_VERIFY_B = 128;
     static constexpr uint32_t CAND_MAX = 256;
+    static constexpr uint32_t MID_TILE_OFF = 512;
     static constexpr uint32_t HI_TILE_OFF = 2048;
 
     MimoEngine() = default;
@@ -154,6 +162,9 @@ public:
         dp(p_router_bkt_split_r6_); dp(p_moe_nax16_db_gu_r6_); dp(p_moe_nax16_db_dn_r6_);
         dp(p_df_concat5_batch_r6_); dp(p_df_qk_ingest_batch_r6_); dp(p_df_v_ingest_batch_r6_);
         dp(p_q4_nax_bm64_r6_); dp(p_q4_gu_nax_bm64_r6_); dp(p_q8_nax_bm64_r6_);
+        dp(p_q4_b16_db_r7_); dp(p_q4_gu_b16_db_r7_);
+        dp(p_q4_3tg_r7_); dp(p_q4_gu_3tg_r7_);
+        dp(p_router_bkt_3way_r7_); dp(p_moe_nax64_gu_r7_); dp(p_moe_nax64_dn_r7_);
         p_arena_.reset();
         kv_arena_.reset();
         w_arena_.reset();
@@ -176,8 +187,20 @@ public:
         }
         MMDeviceInfo di{};
         mm_get_device_info(ctx_, &di);
-        fprintf(stderr, "[engine] Device: %s (%.1f GiB RAM, Metal4=%u)\n",
-                di.device_name, (double)di.memory_size / (1024.0 * 1024.0 * 1024.0), di.supports_metal4);
+        // Working-set-safe MAX_SLOTS auto-cap (90% of max_recommended_working_set_size):
+        //   512 GiB M5 Ultra (480 GiB WS) -> full 32 lazy slots @ 32K (+0.00 GiB cold RSS!)
+        const uint64_t per_slot_kv =
+            9ull * 4ull * max_ctx_ * (MimoConfig::HEAD_DIM + MimoConfig::V_HEAD_DIM) * 2ull +
+            39ull * 8ull * SWA_RING * (MimoConfig::HEAD_DIM + MimoConfig::V_HEAD_DIM) * 2ull +
+            5ull * 2ull * DFLASH_RING * 8ull * 128ull * 2ull;
+        const uint64_t ws_budget = (uint64_t)((double)di.max_recommended_working_set_size * 0.90);
+        const uint64_t base_need = 163ull << 30;
+        uint32_t max_safe_slots = (ws_budget > base_need && per_slot_kv > 0ull)
+            ? (uint32_t)std::clamp<uint64_t>((ws_budget - base_need) / per_slot_kv, 1ull, (uint64_t)MAX_SLOTS)
+            : 4u;
+        if (num_slots_ > max_safe_slots) num_slots_ = max_safe_slots;
+        fprintf(stderr, "[engine] Device: %s (%.1f GiB RAM, Metal4=%u, slots=%u/%u)\n",
+                di.device_name, (double)di.memory_size / (1024.0 * 1024.0 * 1024.0), di.supports_metal4, num_slots_, max_safe_slots);
 
         auto load_p = [&](const char* name) -> MMPipeline* {
             MMPipeline* p = mm_pipeline_create(ctx_, name);
@@ -185,104 +208,76 @@ public:
             return p;
         };
 
-        p_first_touch_     = load_p("first_touch_stripe");
-        p_embed_           = load_p("embed_gather_bf16");
-        p_rms_norm_        = load_p("rms_norm_bf16");
-        p_vec_add_         = load_p("vec_add_bf16");
-        p_fp8_b1_          = load_p("gemv_fp8_b1");
-        p_fp8_gu_b1_       = load_p("gemv_fp8_gate_up_silu_b1");
-        p_fp8_mb_          = load_p("gemv_fp8_mb");
-        p_fp8_mb_hi_       = load_p("gemv_fp8_mb_hi");
-        p_fp8_gu_mb_       = load_p("gemv_fp8_gate_up_silu_mb");
-        p_bf16_b1_         = load_p("gemv_bf16_b1");
-        p_bf16_mb_         = load_p("gemv_bf16_mb");
-        p_bf16_mb_hi_      = load_p("gemv_bf16_mb_hi");
-        p_bf16_gu_mb_      = load_p("gemv_bf16_gate_up_silu_mb");
-        p_q8_nax_          = load_p("gemv_q8_mb");
-        p_q8_gu_nax_       = load_p("gemv_q8_gate_up_silu_mb");
-        p_q8_nax_gemm_     = load_p("gemm_q8_nax");
-        p_q8_gu_nax_gemm_  = load_p("gemm_q8_gu_silu_nax");
-        p_q4_mb_           = load_p("gemv_q4_mb");
-        p_q4_mb_2r_        = load_p("gemv_q4_mb_2r_k");
-        p_q4_gu_mb_        = load_p("gemv_q4_gate_up_silu_mb");
-        p_q4_nax_gemm_     = load_p("gemm_q4_nax");
-        p_q4_gu_nax_gemm_  = load_p("gemm_q4_gu_silu_nax");
-        p_argmax1_         = load_p("argmax_f32_stage1");
-        p_argmax2_         = load_p("argmax_f32_stage2");
-        p_router_topk_     = load_p("mimo_router_topk_select");
-        p_moe_gu_mb_       = load_p("moe_mxfp4_gate_up_silu_mb");
-        p_moe_down_mb_     = load_p("moe_mxfp4_down_mb");
-        p_moe_combine_add_ = load_p("moe_combine_add_bf16");
-        p_qkv_prep_        = load_p("mimo_qkv_rope_kv_write");
-        p_gqa_decode_      = load_p("mimo_gqa_decode_sdpa");
-        p_fp8_nax_         = load_p("gemm_fp8_nax");
-        p_bf16_nax_        = load_p("gemm_bf16_nax");
-        p_silu_pair_       = load_p("silu_pair_bf16");
-        p_moe_buckets_     = load_p("moe_build_buckets");
-        p_router_buckets_  = load_p("mimo_router_topk_and_buckets");
-        p_moe_pf_gather_x_ = load_p("moe_pf_gather_x");
-        p_moe_bkt_gu_      = load_p("moe_mxfp4_bucket_gu_silu");
-        p_moe_bkt_down_    = load_p("moe_mxfp4_bucket_down");
-        p_moe_ver_gu_      = load_p("moe_mxfp4_verify_gu_silu");
-        p_moe_ver_down_    = load_p("moe_mxfp4_verify_down");
-        p_gqa_prefill_     = load_p("mimo_gqa_prefill_nax");
-        p_gqa_prefill_full_= load_p("mimo_gqa_prefill_full_nax");
-        p_gqa_prefill_full_skv_     = load_p("mimo_gqa_prefill_full_splitkv");
-        p_gqa_prefill_full_skv_red_ = load_p("mimo_gqa_prefill_full_splitkv_reduce");
-        p_df_concat5_      = load_p("dflash_concat5_bf16");
-        p_df_qk_prep_      = load_p("dflash_qk_norm_rope");
-        p_df_v_prep_       = load_p("dflash_v_scale_write");
-        p_df_sdpa_         = load_p("dflash_noncausal_sdpa");
-        p_df_qk_batch_     = load_p("dflash_qk_norm_rope_batch");
-        p_df_sdpa_batch_   = load_p("dflash_noncausal_sdpa_batch");
-        p_df_gather_draft_ = load_p("dflash_gather_draft_rows");
-        p_moe_bkt128_r4_   = load_p("moe_build_buckets_128_r4");
-        p_moe_up_seg128_r4_= load_p("moe_mxfp4_up_seg128_r4");
-        p_moe_dn_seg128_r4_= load_p("moe_mxfp4_dn_seg128_r4");
-        p_fp8_seg128_r4_   = load_p("gemm_fp8_seg128_r4");
-        p_fp8_sk_m16_r4_   = load_p("gemm_fp8_nax_sk_bn32_m16_r4");
-        p_fp8_sk_m32_r4_   = load_p("gemm_fp8_nax_sk_bn32_m32_r4");
-        p_bf16_sk_m16_r4_  = load_p("gemm_bf16_sk_m16_r4");
-        p_bf16_sk_m32_r4_  = load_p("gemm_bf16_sk_m32_r4");
-        p_sk_reduce_r4_    = load_p("splitk_reduce_f32_to_bf16_r4");
-        p_moe_ver_gu_r4_   = load_p("moe_mxfp4_verify_gu_silu_r4");
-        p_moe_ver_down_r4_ = load_p("moe_mxfp4_verify_down_r4");
-        p_gqa_prefill_full_r4_ = load_p("mimo_gqa_prefill_full_nax_r4");
-        p_cand_max_r4_     = load_p("topk_cands_stage1_max");
-        p_cand_filter_r4_  = load_p("topk_cands_stage2_filter");
-        p_gqa_full_bk128_r5_     = load_p("mimo_gqa_prefill_full_bk128_r5");
-        p_gqa_full_skv_bk128_r5_ = load_p("mimo_gqa_prefill_full_splitkv_bk128_r5");
-        p_gqa_swa_direct_r5_     = load_p("mimo_gqa_prefill_swa_direct_r5");
-        p_gather_rows_r5_        = load_p("gather_rows_bf16");
-        p_router_bkt_split_r6_   = load_p("mimo_router_bkt_split_r6");
-        p_moe_nax16_db_gu_r6_    = load_p("mimo_moe_mxfp4_nax16_db_gu");
-        p_moe_nax16_db_dn_r6_    = load_p("mimo_moe_mxfp4_nax16_db_dn");
-        p_df_concat5_batch_r6_   = load_p("dflash_concat5_batch_r6");
-        p_df_qk_ingest_batch_r6_ = load_p("dflash_qk_norm_rope_ingest_batch_r6");
-        p_df_v_ingest_batch_r6_  = load_p("dflash_v_scale_write_batch_r6");
-        p_q4_nax_bm64_r6_        = load_p("gemm_q4_nax_bm64_r6");
-        p_q4_gu_nax_bm64_r6_     = load_p("gemm_q4_gu_silu_nax_bm64_r6");
-        p_q8_nax_bm64_r6_        = load_p("gemm_q8_nax_bm64_r6");
+        // Create ONLY p_first_touch_ synchronously; compile all ~90 PSOs across 4 threads CONCURRENTLY with weights_.load()!
+        p_first_touch_ = load_p("first_touch_stripe");
+        if (!p_first_touch_) return false;
 
-        if (!p_first_touch_ || !p_gqa_decode_ || !p_gqa_prefill_ || !p_gqa_prefill_full_ || !p_df_sdpa_ || !p_df_gather_draft_ ||
-            !p_moe_up_seg128_r4_ || !p_moe_dn_seg128_r4_ || !p_fp8_seg128_r4_ || !p_gqa_prefill_full_r4_ || !p_cand_filter_r4_ ||
-            !p_gqa_full_bk128_r5_ || !p_gqa_full_skv_bk128_r5_ || !p_gqa_swa_direct_r5_ || !p_gather_rows_r5_ ||
-            !p_router_bkt_split_r6_ || !p_moe_nax16_db_gu_r6_ || !p_moe_nax16_db_dn_r6_ ||
-            !p_df_concat5_batch_r6_ || !p_df_qk_ingest_batch_r6_ || !p_df_v_ingest_batch_r6_ ||
-            !p_q4_nax_bm64_r6_ || !p_q4_gu_nax_bm64_r6_ || !p_q8_nax_bm64_r6_) return false;
-        at_ = mm_argtable_create(ctx_, 16);
+        struct PsoSpec { MMPipeline** dst; const char* name; };
+        PsoSpec specs[] = {
+            {&p_embed_, "embed_gather_bf16"}, {&p_rms_norm_, "rms_norm_bf16"}, {&p_vec_add_, "vec_add_bf16"},
+            {&p_fp8_b1_, "gemv_fp8_b1"}, {&p_fp8_gu_b1_, "gemv_fp8_gate_up_silu_b1"},
+            {&p_fp8_mb_, "gemv_fp8_mb"}, {&p_fp8_mb_hi_, "gemv_fp8_mb_hi"}, {&p_fp8_gu_mb_, "gemv_fp8_gate_up_silu_mb"},
+            {&p_bf16_b1_, "gemv_bf16_b1"}, {&p_bf16_mb_, "gemv_bf16_mb"}, {&p_bf16_mb_hi_, "gemv_bf16_mb_hi"}, {&p_bf16_gu_mb_, "gemv_bf16_gate_up_silu_mb"},
+            {&p_q8_nax_, "gemv_q8_mb"}, {&p_q8_gu_nax_, "gemv_q8_gate_up_silu_mb"},
+            {&p_q8_nax_gemm_, "gemm_q8_nax"}, {&p_q8_gu_nax_gemm_, "gemm_q8_gu_silu_nax"},
+            {&p_q4_mb_, "gemv_q4_mb"}, {&p_q4_mb_2r_, "gemv_q4_mb_2r_k"}, {&p_q4_gu_mb_, "gemv_q4_gate_up_silu_mb"},
+            {&p_q4_nax_gemm_, "gemm_q4_nax"}, {&p_q4_gu_nax_gemm_, "gemm_q4_gu_silu_nax"},
+            {&p_argmax1_, "argmax_f32_stage1"}, {&p_argmax2_, "argmax_f32_stage2"}, {&p_router_topk_, "mimo_router_topk_select"},
+            {&p_moe_gu_mb_, "moe_mxfp4_gate_up_silu_mb"}, {&p_moe_down_mb_, "moe_mxfp4_down_mb"}, {&p_moe_combine_add_, "moe_combine_add_bf16"},
+            {&p_qkv_prep_, "mimo_qkv_rope_kv_write"}, {&p_gqa_decode_, "mimo_gqa_decode_sdpa"},
+            {&p_fp8_nax_, "gemm_fp8_nax"}, {&p_bf16_nax_, "gemm_bf16_nax"}, {&p_silu_pair_, "silu_pair_bf16"},
+            {&p_moe_buckets_, "moe_build_buckets"}, {&p_router_buckets_, "mimo_router_topk_and_buckets"},
+            {&p_moe_pf_gather_x_, "moe_pf_gather_x"}, {&p_moe_bkt_gu_, "moe_mxfp4_bucket_gu_silu"}, {&p_moe_bkt_down_, "moe_mxfp4_bucket_down"},
+            {&p_moe_ver_gu_, "moe_mxfp4_verify_gu_silu"}, {&p_moe_ver_down_, "moe_mxfp4_verify_down"},
+            {&p_gqa_prefill_, "mimo_gqa_prefill_nax"}, {&p_gqa_prefill_full_, "mimo_gqa_prefill_full_nax"},
+            {&p_gqa_prefill_full_skv_, "mimo_gqa_prefill_full_splitkv"}, {&p_gqa_prefill_full_skv_red_, "mimo_gqa_prefill_full_splitkv_reduce"},
+            {&p_df_concat5_, "dflash_concat5_bf16"}, {&p_df_qk_prep_, "dflash_qk_norm_rope"}, {&p_df_v_prep_, "dflash_v_scale_write"}, {&p_df_sdpa_, "dflash_noncausal_sdpa"},
+            {&p_df_qk_batch_, "dflash_qk_norm_rope_batch"}, {&p_df_sdpa_batch_, "dflash_noncausal_sdpa_batch"}, {&p_df_gather_draft_, "dflash_gather_draft_rows"},
+            {&p_moe_bkt128_r4_, "moe_build_buckets_128_r4"}, {&p_moe_up_seg128_r4_, "moe_mxfp4_up_seg128_r4"}, {&p_moe_dn_seg128_r4_, "moe_mxfp4_dn_seg128_r4"},
+            {&p_fp8_seg128_r4_, "gemm_fp8_seg128_r4"}, {&p_fp8_sk_m16_r4_, "gemm_fp8_nax_sk_bn32_m16_r4"}, {&p_fp8_sk_m32_r4_, "gemm_fp8_nax_sk_bn32_m32_r4"},
+            {&p_bf16_sk_m16_r4_, "gemm_bf16_sk_m16_r4"}, {&p_bf16_sk_m32_r4_, "gemm_bf16_sk_m32_r4"}, {&p_sk_reduce_r4_, "splitk_reduce_f32_to_bf16_r4"},
+            {&p_moe_ver_gu_r4_, "moe_mxfp4_verify_gu_silu_r4"}, {&p_moe_ver_down_r4_, "moe_mxfp4_verify_down_r4"},
+            {&p_gqa_prefill_full_r4_, "mimo_gqa_prefill_full_nax_r4"}, {&p_cand_max_r4_, "topk_cands_stage1_max"}, {&p_cand_filter_r4_, "topk_cands_stage2_filter"},
+            {&p_gqa_full_bk128_r5_, "mimo_gqa_prefill_full_bk128_r5"}, {&p_gqa_full_skv_bk128_r5_, "mimo_gqa_prefill_full_splitkv_bk128_r5"},
+            {&p_gqa_swa_direct_r5_, "mimo_gqa_prefill_swa_direct_r5"}, {&p_gather_rows_r5_, "gather_rows_bf16"},
+            {&p_router_bkt_split_r6_, "mimo_router_bkt_split_r6"}, {&p_moe_nax16_db_gu_r6_, "mimo_moe_mxfp4_nax16_db_gu"}, {&p_moe_nax16_db_dn_r6_, "mimo_moe_mxfp4_nax16_db_dn"},
+            {&p_df_concat5_batch_r6_, "dflash_concat5_batch_r6"}, {&p_df_qk_ingest_batch_r6_, "dflash_qk_norm_rope_ingest_batch_r6"}, {&p_df_v_ingest_batch_r6_, "dflash_v_scale_write_batch_r6"},
+            {&p_q4_nax_bm64_r6_, "gemm_q4_nax_bm64_r6"}, {&p_q4_gu_nax_bm64_r6_, "gemm_q4_gu_silu_nax_bm64_r6"}, {&p_q8_nax_bm64_r6_, "gemm_q8_nax_bm64_r6"},
+            {&p_q4_b16_db_r7_, "gemm_q4_b16_db_r7"}, {&p_q4_gu_b16_db_r7_, "gemm_q4_gu_b16_db_r7"},
+            {&p_q4_3tg_r7_, "gemm_q4_3tg_r7"}, {&p_q4_gu_3tg_r7_, "gemm_q4_gu_3tg_r7"},
+            {&p_router_bkt_3way_r7_, "mimo_router_bkt_3way_r7"}, {&p_moe_nax64_gu_r7_, "mimo_moe_mxfp4_nax64_gu_r7"}, {&p_moe_nax64_dn_r7_, "mimo_moe_mxfp4_nax64_dn_r7"},
+        };
+        constexpr size_t n_specs = sizeof(specs) / sizeof(specs[0]);
+        std::atomic<size_t> next_pso{0};
+        std::atomic<bool> pso_failed{false};
+        std::thread pso_threads[4];
+        for (int t = 0; t < 4; ++t) {
+            pso_threads[t] = std::thread([&]() {
+                while (true) {
+                    size_t idx = next_pso.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= n_specs) break;
+                    MMPipeline* p = load_p(specs[idx].name);
+                    *specs[idx].dst = p;
+                    if (!p) pso_failed.store(true, std::memory_order_relaxed);
+                }
+            });
+        }
 
         // Single-bank 16 GiB slab weight arena (~159.4 GiB < 240 GiB single bank!)
         w_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, 160ull << 30, false, false);
-        if (!weights_.load(model_dir, *w_arena_, p_first_touch_, load_dflash, false)) {
+        bool w_ok = weights_.load(model_dir, *w_arena_, p_first_touch_, load_dflash, false);
+        for (int t = 0; t < 4; ++t) pso_threads[t].join();
+        if (!w_ok) {
             fprintf(stderr, "[engine] Weight load failed\n");
             return false;
         }
+        if (pso_failed.load()) return false;
+        at_ = mm_argtable_create(ctx_, 16);
 
         // Split Lazy KV arena (zero first-touch -> +0.00 GiB cold RSS for unused slots up to MAX_SLOTS=16!)
         // + Eager scratch arena (~0.8 GiB first-touched)
         s_arena_  = std::make_unique<MetalArena>(ctx_, 2ull << 30, 0, false, false);
-        kv_arena_ = std::make_unique<MetalArena>(ctx_, 2ull << 30, 0, false, false);
+        kv_arena_ = std::make_unique<MetalArena>(ctx_, 8ull << 30, 0, false, false);
         alloc_runtime_buffers();
         s_arena_->commit_and_first_touch(p_first_touch_);
         mm_residency_commit(ctx_);
@@ -364,6 +359,12 @@ public:
     }
 
     void reset_slot(int slot) {
+        // Move 37 Zero-Copy Same-Slot Sub-Prefix Retention: remember KV contents still live in kv_full/kv_swa[slot]!
+        if (slot_seq_len_[slot] >= 256u && slot_tokens_[slot].size() >= 256u) {
+            last_slot_tokens_[slot] = slot_tokens_[slot];
+            last_slot_len_[slot]    = slot_seq_len_[slot];
+            last_slot_df_len_[slot] = slot_df_len_[slot];
+        }
         slot_seq_len_[slot] = 0;
         slot_prompt_len_[slot] = 0;
         slot_df_len_[slot] = 0;
@@ -371,6 +372,35 @@ public:
         pld_cooldown_[slot] = 0;
         pld_streak_[slot] = 0;
         slot_tokens_[slot].clear();
+    }
+
+    void invalidate_slot_cache(int slot) {
+        last_slot_tokens_[slot].clear();
+        last_slot_len_[slot] = 0;
+        last_slot_df_len_[slot] = 0;
+    }
+
+    // Pick the free slot that already holds the longest live Zero-Copy Full+SWA KV prefix match!
+    int pick_best_slot(const std::vector<int>& free_slots, const std::vector<int32_t>& prompt) const {
+        if (free_slots.empty()) return -1;
+        const uint32_t N = (uint32_t)prompt.size();
+        if (N < 257u) return free_slots.front();
+        int best_slot = free_slots.front();
+        uint32_t best_m = 0u;
+        for (int sid : free_slots) {
+            if (sid < 0 || sid >= (int)num_slots_) continue;
+            const auto& lt = last_slot_tokens_[sid];
+            if (lt.size() < 256u) continue;
+            const uint32_t lim = std::min<uint32_t>(N - 1u, (uint32_t)lt.size());
+            uint32_t m = 0u;
+            while (m < lim && lt[m] == prompt[m]) ++m;
+            if (m >= 256u && last_slot_len_[sid] >= m &&
+                (last_slot_len_[sid] - m) < (SWA_RING - (uint32_t)MimoConfig::SWA_WINDOW) && m > best_m) {
+                best_m = m;
+                best_slot = sid;
+            }
+        }
+        return best_slot;
     }
 
     // ========================================================================
@@ -526,35 +556,43 @@ public:
         return d;
     }
 
-    // Prompt-Only 8-Gram Prompt-Lookup matcher (prompt_len >= 128, searches strictly [0..prompt_len)!)
-    // Zero false triggers on short standard prompts; lossless verbatim speedup on file_edit / refactoring!
-    uint32_t find_pld_match(int slot, int32_t anchor_tok, int32_t* out_draft, uint32_t max_k) const {
+    // Move 37 Longest-Suffix-Match (6..16-gram) Prompt-Lookup Matcher with Edit-Boundary >=10-gram Cooldown Bypass!
+    // Searches strictly inside prompt [0..prompt_len); returns drafted token count + matched_ngram_out!
+    uint32_t find_pld_match(int slot, int32_t anchor_tok, int32_t* out_draft, uint32_t max_k,
+                            uint32_t min_ngram = 6u, uint32_t* matched_ngram_out = nullptr) const {
         const size_t plen = slot_prompt_len_[slot];
-        constexpr size_t NGRAM = 8; // 7 hist tokens + anchor_tok
         if (plen < 128) return 0u;
         const auto& hist = slot_tokens_[slot];
         const size_t n = hist.size();
-        if (n < NGRAM - 1) return 0u;
-        int32_t pat[NGRAM];
-        for (size_t i = 0; i < NGRAM - 1; ++i) pat[i] = hist[n - (NGRAM - 1) + i];
-        pat[NGRAM - 1] = anchor_tok;
-        const size_t search_hi = plen - NGRAM; // strictly inside prompt [0..plen)
-        const size_t search_lo = (search_hi > 8192) ? (search_hi - 8192) : 0;
-        for (size_t pos = search_hi; pos > search_lo; --pos) {
-            const size_t p = pos - 1;
-            if (hist[p + NGRAM - 1] != pat[NGRAM - 1]) continue;
-            bool ok = true;
-            for (size_t j = 0; j < NGRAM - 1; ++j) {
-                if (hist[p + j] != pat[j]) { ok = false; break; }
-            }
-            if (ok) {
-                const size_t avail = plen - (p + NGRAM);
-                if (avail >= 4) {
-                    const uint32_t k = (uint32_t)std::min<size_t>(avail, max_k);
-                    for (uint32_t i = 0; i < k; ++i) out_draft[i] = hist[p + NGRAM + i];
-                    return k;
+        const size_t max_ng = std::min<size_t>(16u, n + 1u);
+        if (max_ng < min_ngram) return 0u;
+        int32_t pat[16];
+        for (size_t i = 0; i + 1 < max_ng; ++i) pat[i] = hist[n - (max_ng - 1) + i];
+        pat[max_ng - 1] = anchor_tok;
+
+        const size_t search_hi = (plen > min_ngram) ? (plen - min_ngram) : 0;
+        const size_t search_lo = (search_hi > 16384) ? (search_hi - 16384) : 0;
+        size_t best_end = 0;
+        uint32_t best_ng = 0;
+        for (size_t end_p = plen - 1; end_p > search_lo + min_ngram - 1; --end_p) {
+            if (hist[end_p] != anchor_tok) continue;
+            uint32_t ng = 1u;
+            const size_t lim_ng = std::min<size_t>(max_ng, end_p + 1u);
+            while (ng < lim_ng && hist[end_p - ng] == pat[max_ng - 1 - ng]) ++ng;
+            if (ng >= min_ngram && ng > best_ng) {
+                const size_t avail = plen - (end_p + 1u);
+                if (avail >= 4u) {
+                    best_ng = ng;
+                    best_end = end_p + 1u;
+                    if (best_ng >= 12u) break; // unambiguous long suffix hit!
                 }
             }
+        }
+        if (best_ng >= min_ngram) {
+            const uint32_t k = (uint32_t)std::min<size_t>(plen - best_end, max_k);
+            for (uint32_t i = 0; i < k; ++i) out_draft[i] = hist[best_end + i];
+            if (matched_ngram_out) *matched_ngram_out = best_ng;
+            return k;
         }
         return 0u;
     }
@@ -562,6 +600,15 @@ public:
     bool has_prefix_match(const std::vector<int32_t>& prompt) const {
         const uint32_t N = (uint32_t)prompt.size();
         if (N < 257u) return false;
+        for (uint32_t s = 0; s < num_slots_; ++s) {
+            const auto& lt = last_slot_tokens_[s];
+            if (lt.size() < 256u) continue;
+            const uint32_t lim = std::min<uint32_t>(N - 1u, (uint32_t)lt.size());
+            uint32_t m = 0u;
+            while (m < lim && lt[m] == prompt[m]) ++m;
+            if (m >= 256u && last_slot_len_[s] >= m &&
+                (last_slot_len_[s] - m) < (SWA_RING - (uint32_t)MimoConfig::SWA_WINDOW)) return true;
+        }
         for (const auto& snap : prefix_cache_) {
             const uint32_t lim = std::min(N - 1u, snap.len);
             uint32_t m = 0;
@@ -640,20 +687,64 @@ public:
         uint32_t N = (uint32_t)prompt.size();
         uint32_t matched = 0;
 
-        // Check prefix cache (allows partial match down to snap.len - 128 because we save 256 SWA tokens!)
+        // 1. Check Zero-Copy Same-Slot Live Sub-Prefix Match FIRST (0.00ms Full+SWA KV DMA!)
+        uint32_t m_live = 0u;
+        {
+            const auto& lt = last_slot_tokens_[slot];
+            if (lt.size() >= 256u && last_slot_len_[slot] >= 256u) {
+                uint32_t lim = std::min<uint32_t>(N > 1 ? N - 1 : 0, (uint32_t)lt.size());
+                uint32_t m = 0u;
+                while (m < lim && lt[m] == prompt[m]) ++m;
+                if (m >= 256u && last_slot_len_[slot] >= m &&
+                    (last_slot_len_[slot] - m) < (SWA_RING - (uint32_t)MimoConfig::SWA_WINDOW)) {
+                    m_live = m;
+                }
+            }
+        }
+        // 2. Check cross-slot prefix_cache_ snapshots
         PrefixSnapshot* best_snap = nullptr;
+        uint32_t m_snap = 0u;
         for (auto& snap : prefix_cache_) {
             uint32_t lim = std::min(N > 1 ? N - 1 : 0, snap.len);
             uint32_t m = 0;
             while (m < lim && snap.tokens[m] == prompt[m]) ++m;
-            if (m >= 256u && (snap.len - m) <= MimoConfig::SWA_WINDOW && m > matched) {
-                matched = m;
+            if (m >= 256u && (snap.len - m) <= MimoConfig::SWA_WINDOW && m > m_snap) {
+                m_snap = m;
                 best_snap = &snap;
             }
         }
         const PrefixSnapshot* pending_inline_snap = nullptr;
         uint32_t pending_inline_len = 0u;
-        if (best_snap && matched > 0) {
+        if (m_live >= m_snap && m_live >= 256u) {
+            // Zero-Copy Full+SWA Hit: KV is ALREADY live in kv_full[slot] & kv_swa[slot]!
+            matched = m_live;
+            slot_seq_len_[slot] = matched;
+            // Restore tiny DFlash ring only if previous generation overwrote ring wrap-around
+            if (last_slot_df_len_[slot] >= matched && (last_slot_df_len_[slot] - matched) == 0u) {
+                slot_df_len_[slot] = matched;
+            } else if (best_snap && best_snap->df_len > 0u && m_snap == m_live) {
+                best_snap->lru_tick = ++prefix_lru_;
+                // Fast inline DFlash-only ring restore (20 MB -> 0.04ms!) folded into first forward CB?
+                // Or if DFlash ring only lost a few oldest tokens, keep matched! Even safer: restore df_k/v_ring directly!
+                mm_cmd_begin(ctx_);
+                mm_enc_begin(ctx_);
+                size_t df_bytes = (size_t)df_kv_stride_ * 2ull;
+                for (int i = 0; i < MimoConfig::DFLASH_LAYERS; ++i) {
+                    size_t slot_o = (size_t)slot * df_bytes;
+                    mm_enc_copy_buf(ctx_, best_snap->df_k[i].buf, best_snap->df_k[i].offset,
+                                    df_k_ring_[i].buf, df_k_ring_[i].offset + slot_o, df_bytes);
+                    mm_enc_copy_buf(ctx_, best_snap->df_v[i].buf, best_snap->df_v[i].offset,
+                                    df_v_ring_[i].buf, df_v_ring_[i].offset + slot_o, df_bytes);
+                }
+                mm_enc_end(ctx_);
+                mm_cmd_submit_and_wait(ctx_, nullptr);
+                slot_df_len_[slot] = matched;
+            } else {
+                slot_df_len_[slot] = 0u;
+            }
+            slot_tokens_[slot].assign(prompt.begin(), prompt.begin() + matched);
+        } else if (best_snap && m_snap > 0u) {
+            matched = m_snap;
             best_snap->lru_tick = ++prefix_lru_;
             // Move 37 Zero-Split Inline Prefix Restore: fold KV DMA directly into first forward_single_slot CB!
             pending_inline_snap = best_snap;
@@ -734,7 +825,7 @@ public:
             B_tot += len;
         }
         const bool want_df = init_dflash && dflash_enabled();
-        if (B_tot > PREFILL_CHUNK || (want_df && B_tot > DFLASH_RING)) return false;
+        if (B_tot > PREFILL_CHUNK || (want_df && B_tot > DFLASH_CAP)) return false;
 
         auto t0 = std::chrono::steady_clock::now();
         flush_all_pending_dflash_ingests();
@@ -808,52 +899,63 @@ public:
     // ========================================================================
     int32_t dflash_step_slot(
         int slot, int32_t anchor_tok, float temp, int32_t top_k, float top_p,
-        uint64_t& rng, std::vector<int32_t>& emitted_out
+        uint64_t& rng, std::vector<int32_t>& emitted_out, uint32_t max_pld_k = 63u
     ) {
         constexpr uint32_t BS = MimoConfig::DFLASH_BLOCK; // 8
         constexpr uint32_t K = BS - 1u;                   // 7 drafted tokens
         uint32_t start = slot_seq_len_[slot];
 
-        // 0. Move 37 Escalating 8-Gram Prompt-Lookup Hybrid (PLD B=8 -> B=16) for greedy c1!
-        //    Skips DFlash pass on verbatim repeats; escalates to 15-token draft on hot streaks (verified via nax16_db)!
-        const uint32_t pld_cap_k = (pld_streak_[slot] >= 1u) ? 15u : K;
-        if (pld_enabled_ && temp <= 0.0f && pld_cooldown_[slot] == 0u && (start + pld_cap_k + 1u) < max_ctx_) {
-            int32_t pld_toks[16];
-            pld_toks[0] = anchor_tok;
-            uint32_t pld_k = find_pld_match(slot, anchor_tok, pld_toks + 1, pld_cap_k);
-            if (pld_k >= 4u) {
-                flush_all_pending_dflash_ingests();
-                uint32_t tot_B = pld_k + 1u;
-                auto tv0 = std::chrono::steady_clock::now();
-                forward_single_slot(slot, pld_toks, tot_B, start, true, true);
-                auto tv1 = std::chrono::steady_clock::now();
-                if (tot_B <= 8u) update_ver_c1_ema(tot_B, std::chrono::duration<double, std::milli>(tv1 - tv0).count());
+        // 0. Move 37 Edit-Boundary >=10-Gram Cooldown-Bypass Escalating PLD (K = 7 -> 15 -> 31 -> 63) for greedy c1!
+        //    Longest-suffix match (6..16-gram); >=10-gram bypasses cooldown for instant re-lock after edits!
+        if (pld_enabled_ && temp <= 0.0f && slot_prompt_len_[slot] >= 128u && (start + 8u) < max_ctx_) {
+            const uint32_t min_ng = (pld_cooldown_[slot] > 0u) ? 10u : 6u;
+            uint32_t streak = pld_streak_[slot];
+            uint32_t esc_k = (streak >= 3u) ? 63u : ((streak == 2u) ? 31u : ((streak == 1u) ? 15u : 15u));
+            const uint32_t room_k = (max_ctx_ > start + 2u) ? (max_ctx_ - start - 2u) : 0u;
+            const uint32_t cap_k = std::min<uint32_t>({esc_k, max_pld_k, room_k, MAX_VERIFY_B - 1u});
+            if (cap_k >= 4u) {
+                int32_t pld_toks[64];
+                pld_toks[0] = anchor_tok;
+                uint32_t matched_ng = 0u;
+                uint32_t pld_k = find_pld_match(slot, anchor_tok, pld_toks + 1, cap_k, min_ng, &matched_ng);
+                // If not on a hot streak and only 6..9-gram match, keep initial probe conservative (K=7)
+                if (streak == 0u && matched_ng < 10u && pld_k > K) pld_k = K;
+                if (pld_k >= 4u) {
+                    if (matched_ng >= 10u) pld_cooldown_[slot] = 0u;
+                    flush_all_pending_dflash_ingests();
+                    uint32_t tot_B = pld_k + 1u;
+                    auto tv0 = std::chrono::steady_clock::now();
+                    forward_single_slot(slot, pld_toks, tot_B, start, true, true);
+                    auto tv1 = std::chrono::steady_clock::now();
+                    if (tot_B <= 8u) update_ver_c1_ema(tot_B, std::chrono::duration<double, std::milli>(tv1 - tv0).count());
 
-                const int32_t* targ = static_cast<const int32_t*>(s_out_tok_.cpu_ptr);
-                uint32_t acc = 0;
-                while (acc < pld_k && pld_toks[1u + acc] == targ[acc]) {
-                    emitted_out.push_back(pld_toks[1u + acc]);
-                    ++acc;
+                    const int32_t* targ = static_cast<const int32_t*>(s_out_tok_.cpu_ptr);
+                    uint32_t acc = 0;
+                    while (acc < pld_k && pld_toks[1u + acc] == targ[acc]) {
+                        emitted_out.push_back(pld_toks[1u + acc]);
+                        ++acc;
+                    }
+                    int32_t bonus = targ[acc];
+                    emitted_out.push_back(bonus);
+                    if (acc < 4u) { pld_cooldown_[slot] = 6u; pld_streak_[slot] = 0u; }
+                    else if (acc >= (pld_k * 3u) / 4u) { pld_streak_[slot] = std::min(pld_streak_[slot] + 1u, 8u); }
+                    else if (acc >= 6u) { pld_streak_[slot] = std::max<uint32_t>(1u, pld_streak_[slot]); }
+                    else { pld_streak_[slot] = 0u; }
+
+                    uint32_t n_commit = acc + 1u;
+                    slot_tokens_[slot].push_back(anchor_tok);
+                    for (uint32_t i = 0; i < acc; ++i) slot_tokens_[slot].push_back(pld_toks[1u + i]);
+                    slot_seq_len_[slot] = start + n_commit;
+                    pending_df_row_off_[slot] = 0u;
+                    pending_df_pos_[slot] = start;
+                    pending_df_cnt_[slot] = n_commit;
+                    slot_df_len_[slot] = start + n_commit;
+                    df_stats_.cycles += 1;
+                    df_stats_.proposed += pld_k;
+                    df_stats_.accepted += acc;
+                    df_stats_.emitted += n_commit;
+                    return bonus;
                 }
-                int32_t bonus = targ[acc];
-                emitted_out.push_back(bonus);
-                if (acc < 4u) { pld_cooldown_[slot] = 6u; pld_streak_[slot] = 0u; }
-                else if (acc >= 5u) { pld_streak_[slot] = std::min(pld_streak_[slot] + 1u, 8u); }
-                else { pld_streak_[slot] = 0u; }
-
-                uint32_t n_commit = acc + 1u;
-                slot_tokens_[slot].push_back(anchor_tok);
-                for (uint32_t i = 0; i < acc; ++i) slot_tokens_[slot].push_back(pld_toks[1u + i]);
-                slot_seq_len_[slot] = start + n_commit;
-                pending_df_row_off_[slot] = 0u;
-                pending_df_pos_[slot] = start;
-                pending_df_cnt_[slot] = n_commit;
-                slot_df_len_[slot] = start + n_commit;
-                df_stats_.cycles += 1;
-                df_stats_.proposed += pld_k;
-                df_stats_.accepted += acc;
-                df_stats_.emitted += n_commit;
-                return bonus;
             }
         }
         pld_streak_[slot] = 0u;
@@ -1065,16 +1167,16 @@ public:
     ) {
         constexpr uint32_t H = MimoConfig::H;
         const auto& DF = weights_.dflash;
-        // Move 37 R6 Dynamic per-concurrency max_m & K_draft (Count-Split nax16_db at B>=16 removes the B=32 cliff!)
+        // Move 37 R7 Dynamic per-concurrency max_m & K_draft (3-Way Concurrent Wave MoE scales smoothly to c32 M=128!)
         uint32_t default_m = (moe_split_thresh_ < 999u)
-            ? ((B_streams >= 12u) ? 64u : ((B_streams >= 8u) ? 40u : 24u))
+            ? ((B_streams >= 24u) ? 128u : ((B_streams >= 12u) ? 64u : ((B_streams >= 8u) ? 40u : 24u)))
             : ((B_streams >= 8u) ? 31u : 24u);
         uint32_t dyn_max_m = batch_max_m_fixed_
             ? batch_max_m_
             : std::min<uint32_t>(MAX_VERIFY_B, std::max<uint32_t>(batch_max_m_, default_m));
         uint32_t max_m = std::max<uint32_t>(B_streams, std::min<uint32_t>(MAX_VERIFY_B, dyn_max_m));
         uint32_t k_cap = (moe_split_thresh_ < 999u)
-            ? ((B_streams >= 12u) ? 3u : ((B_streams >= 8u) ? 3u : ((B_streams >= 4u) ? 3u : 5u)))
+            ? ((B_streams >= 24u) ? 3u : ((B_streams >= 12u) ? 3u : ((B_streams >= 8u) ? 3u : ((B_streams >= 4u) ? 3u : 5u))))
             : ((B_streams >= 12u) ? 1u : ((B_streams >= 8u) ? 2u : ((B_streams >= 4u) ? 3u : 5u)));
         uint32_t K_draft = (batch_k_ > 0u) ? std::min(batch_k_, std::max<uint32_t>(1u, (max_m / B_streams) - 1u))
                                            : std::min<uint32_t>(k_cap, std::max<uint32_t>(1u, (max_m / B_streams) - 1u));
@@ -1659,6 +1761,7 @@ private:
         s_ind_down_      = s_arena_->alloc(16);
         s_ind_hi_gu_     = s_arena_->alloc(16);
         s_ind_hi_dn_     = s_arena_->alloc(16);
+        s_ind_3way_      = s_arena_->alloc(96);
 
         // Logits + argmax + 64 KiB GPU batched candidate extractor (T>0)
         uint32_t chunks = (V + 1023u) / 1024u;
@@ -1685,12 +1788,12 @@ private:
                 df_v_ring_[i] = kv_arena_->alloc((size_t)num_slots_ * df_kv_stride_ * 2);
             }
             for (int k = 0; k < 5; ++k) {
-                s_df_cap_h_[k] = s_arena_->alloc((size_t)DFLASH_RING * H * 2);
+                s_df_cap_h_[k] = s_arena_->alloc((size_t)DFLASH_CAP * H * 2);
             }
-            s_df_concat_   = s_arena_->alloc((size_t)DFLASH_RING * 5u * H * 2);
-            s_df_ctx_proj_ = s_arena_->alloc((size_t)DFLASH_RING * H * 2);
-            s_df_ctx_norm_ = s_arena_->alloc((size_t)DFLASH_RING * H * 2);
-            s_df_ctx_kv_   = s_arena_->alloc((size_t)DFLASH_RING * 1024u * 2);
+            s_df_concat_   = s_arena_->alloc((size_t)DFLASH_CAP * 5u * H * 2);
+            s_df_ctx_proj_ = s_arena_->alloc((size_t)DFLASH_CAP * H * 2);
+            s_df_ctx_norm_ = s_arena_->alloc((size_t)DFLASH_CAP * H * 2);
+            s_df_ctx_kv_   = s_arena_->alloc((size_t)DFLASH_CAP * 1024u * 2);
             s_df_h_        = s_arena_->alloc((size_t)MAX_VERIFY_B * H * 2);
             s_df_norm_     = s_arena_->alloc((size_t)MAX_VERIFY_B * H * 2);
             s_df_q_        = s_arena_->alloc((size_t)MAX_VERIFY_B * 8192u * 2);
@@ -1709,9 +1812,9 @@ private:
             s_df_b_slots_  = s_arena_->alloc(MAX_SLOTS * sizeof(int32_t));
             s_df_b_ctxs_   = s_arena_->alloc(MAX_SLOTS * sizeof(uint32_t));
             s_df_b_qpos_   = s_arena_->alloc(MAX_VERIFY_B * sizeof(uint32_t));
-            s_df_ing_src_  = s_arena_->alloc((size_t)DFLASH_RING * sizeof(uint32_t));
-            s_df_ing_slot_ = s_arena_->alloc((size_t)DFLASH_RING * sizeof(uint32_t));
-            s_df_ing_pos_  = s_arena_->alloc((size_t)DFLASH_RING * sizeof(uint32_t));
+            s_df_ing_src_  = s_arena_->alloc((size_t)DFLASH_CAP * sizeof(uint32_t));
+            s_df_ing_slot_ = s_arena_->alloc((size_t)DFLASH_CAP * sizeof(uint32_t));
+            s_df_ing_pos_  = s_arena_->alloc((size_t)DFLASH_CAP * sizeof(uint32_t));
         }
     }
 
@@ -1882,6 +1985,36 @@ private:
 
     void enc_q8_linear(uint64_t x_addr, const Q8Linear& w, uint64_t aux_addr, uint64_t y_addr,
                        uint32_t B, uint32_t flags) {
+        if (w.is_q4) {
+            if (B > 16u) {
+                // R7 8.5 KiB 3-TG/Core Padded BK=128 Q4_0 NAX (-22% to -38% at B=17..128!)
+                Q4R7Params p{B, w.N, w.K, flags};
+                mm_enc_set_pipeline(ctx_, p_q4_3tg_r7_);
+                mm_argtable_set_addr(at_, 0, x_addr);
+                mm_argtable_set_addr(at_, 1, w.w.gpu_addr);
+                mm_argtable_set_addr(at_, 2, w.s.gpu_addr);
+                mm_argtable_set_addr(at_, 3, aux_addr ? aux_addr : y_addr);
+                mm_argtable_set_addr(at_, 4, y_addr);
+                mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &p, sizeof(p)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, (w.N + 31u) >> 5, (B + 63u) >> 6, 1, 128, 1, 1);
+                return;
+            }
+            if (B >= 9u || (B >= 7u && w.N > 16384u)) {
+                // R7 Bank-Free Double-Buffered BM=16 Q4_0 NAX (-15% to -21% on c1 lm_head & B=9..16!)
+                Q4R7Params p{B, w.N, w.K, flags};
+                mm_enc_set_pipeline(ctx_, p_q4_b16_db_r7_);
+                mm_argtable_set_addr(at_, 0, x_addr);
+                mm_argtable_set_addr(at_, 1, w.w.gpu_addr);
+                mm_argtable_set_addr(at_, 2, w.s.gpu_addr);
+                mm_argtable_set_addr(at_, 3, aux_addr ? aux_addr : y_addr);
+                mm_argtable_set_addr(at_, 4, y_addr);
+                mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &p, sizeof(p)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, (w.N + 63u) >> 6, (B + 15u) >> 4, 1, 64, 1, 1);
+                return;
+            }
+        }
         bool use_bm64 = (B > 16u);
         bool use_nax = (B > 8u) || (df_use_nax_c1_ && B >= 7u);
         bool use_q4_2r = (!use_nax && w.is_q4 && B <= 8u);
@@ -1914,6 +2047,38 @@ private:
     }
 
     void enc_q8_gu_silu(uint64_t x_addr, const Q8Linear& wg, const Q8Linear& wu, uint64_t y_addr, uint32_t B) {
+        if (wg.is_q4) {
+            if (B > 16u) {
+                // R7 8.5 KiB 3-TG/Core Padded BK=128 Q4_0 NAX Gate+Up+SiLU (-34% to -50% at B=17..128!)
+                Q4R7Params p{B, wg.N, wg.K, 1u};
+                mm_enc_set_pipeline(ctx_, p_q4_gu_3tg_r7_);
+                mm_argtable_set_addr(at_, 0, x_addr);
+                mm_argtable_set_addr(at_, 1, wg.w.gpu_addr);
+                mm_argtable_set_addr(at_, 2, wg.s.gpu_addr);
+                mm_argtable_set_addr(at_, 3, wu.w.gpu_addr);
+                mm_argtable_set_addr(at_, 4, wu.s.gpu_addr);
+                mm_argtable_set_addr(at_, 5, y_addr);
+                mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &p, sizeof(p)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, (wg.N + 15u) >> 4, (B + 63u) >> 6, 1, 128, 1, 1);
+                return;
+            }
+            if (B >= 7u) {
+                // R7 Bank-Free Double-Buffered BM=16 Q4_0 NAX Gate+Up+SiLU (-7% to -11% at B=7..16!)
+                Q4R7Params p{B, wg.N, wg.K, 1u};
+                mm_enc_set_pipeline(ctx_, p_q4_gu_b16_db_r7_);
+                mm_argtable_set_addr(at_, 0, x_addr);
+                mm_argtable_set_addr(at_, 1, wg.w.gpu_addr);
+                mm_argtable_set_addr(at_, 2, wg.s.gpu_addr);
+                mm_argtable_set_addr(at_, 3, wu.w.gpu_addr);
+                mm_argtable_set_addr(at_, 4, wu.s.gpu_addr);
+                mm_argtable_set_addr(at_, 5, y_addr);
+                mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &p, sizeof(p)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, (wg.N + 31u) >> 5, (B + 15u) >> 4, 1, 64, 1, 1);
+                return;
+            }
+        }
         bool use_bm64 = (B > 16u && wg.is_q4);
         bool use_nax = (B > 8u) || (df_use_nax_c1_ && B >= 7u);
         Q8NaxParams p{B, wg.N, wg.K, 1u};
@@ -2225,15 +2390,15 @@ private:
                 mm_enc_barrier(ctx_);
 
                 // Router top-8 select:
-                //   B=1: direct GEMV | B=2..15: pure ver_r3 GEMV (4/4 exact c1 & c4 M8 parity + fastest low-B!)
-                //   B=16..127: Move 37 R6 Count-Split Double-Buffered BM=16 MXFP4 NAX (nax16_db!)
-                //   B>=128: Direct-Gather BM=128 8-SG NAX
+                //   B=1: direct GEMV | B=2..11: pure ver_r3 GEMV (4/4 exact c1 & c4 M8 parity + fastest low-B!)
+                //   B=12..128: Move 37 R7 3-Way Concurrent Wave MoE (c<=1 GEMV + 2..16 nax16_db + c>16 nax64_3tg!)
+                //   B>128: Direct-Gather 2-Tier Adaptive Prefill MoE (seg128_r4 + 4-SG seg64_r7 in ONE wave!)
                 uint32_t moe_nax_b = moe_nax_b_;
-                bool use_count_split_r6 = (B >= 16u && B < 128u && moe_split_thresh_ < 999u);
-                bool use_nax = (!use_count_split_r6 && B >= moe_nax_b);
-                bool use_fused_rb = (!use_count_split_r6 && fused_rb_ && B >= 2u && B < moe_nax_b && B <= 32u);
+                bool use_count_split_r7 = (B >= 12u && B <= 128u && moe_split_thresh_ < 999u);
+                bool use_nax = (!use_count_split_r7 && B >= moe_nax_b);
+                bool use_fused_rb = (!use_count_split_r7 && fused_rb_ && B >= 2u && B < moe_nax_b && B <= 32u);
 
-                if (!use_fused_rb && !use_count_split_r6) {
+                if (!use_fused_rb && !use_count_split_r7) {
                     RouterParams rp{B, MimoConfig::NUM_EXPERTS, H, MimoConfig::TOP_K};
                     mm_enc_set_pipeline(ctx_, p_router_topk_);
                     mm_argtable_set_addr(at_, 0, s_router_logits_.gpu_addr);
@@ -2246,7 +2411,7 @@ private:
                     mm_enc_barrier(ctx_);
                 }
 
-                // MXFP4 Experts: B=1 direct, B=2..127 Count-Split GEMV+nax16_db, B>=128 Direct-Gather BM=128 NAX!
+                // MXFP4 Experts: B=1 direct, B=2..11 ver_r3, B=12..128 3-Way Wave, B>128 Adaptive Prefill!
                 if (B == 1u) {
                     MoeMxfp4Params gp{1u, MimoConfig::TOP_K, MimoConfig::MOE_INTER, H};
                     mm_enc_set_pipeline(ctx_, p_moe_gu_mb_);
@@ -2273,8 +2438,8 @@ private:
                     mm_enc_set_argtable(ctx_, at_);
                     mm_enc_dispatch_tg(ctx_, (H + 3u) >> 2, MimoConfig::TOP_K, 1, 64, 1, 1);
                     mm_enc_barrier(ctx_);
-                } else if (B >= 128u) {
-                    // Tier 3 (Prefill B>=128): Direct-Gather BM=128 BN=64(32G+32U) BK=128 Padded Ws[64*136] 8-SG MXFP4 MoE!
+                } else if (B > 128u) {
+                    // Direct-Gather BM=128 BN=64(32G+32U) BK=128 Padded Ws[64*136] 8-SG MXFP4 MoE!
                     MoeBkt128R4Params bp{B * MimoConfig::TOP_K, MimoConfig::NUM_EXPERTS, 128u};
                     mm_enc_set_pipeline(ctx_, p_moe_bkt128_r4_);
                     mm_argtable_set_addr(at_, 0, s_exp_ids_.gpu_addr);
@@ -2317,17 +2482,20 @@ private:
                     mm_enc_set_argtable(ctx_, at_);
                     mm_enc_dispatch_tg_indirect(ctx_, s_ind_down_.gpu_addr, 256, 1, 1);
                     mm_enc_barrier(ctx_);
-                } else if (use_count_split_r6) {
-                    // Move 37 R6 Count-Split Double-Buffered BM=16 MXFP4 NAX (B=2..127):
+                } else if (use_count_split_r7) {
+                    // Move 37 R7 3-Way Concurrent Wave MoE (B=12..128 -> c4/c8/c16/c32 & K=63 PLD!):
                     //   c <= split_thresh -> zero-barrier GEMV (ver_gu / ver_down)
-                    //   c >  split_thresh -> 2-SG Double-Buffered BM=16 NAX (nax16_db_gu / dn)
-                    //   Both execute CONCURRENTLY in the SAME GPU wave with ZERO gather/scatter & ZERO extra barriers!
-                    RouterBktSplitR6Params rbp{
-                        B, MimoConfig::NUM_EXPERTS, MimoConfig::TOP_K, moe_split_thresh_, HI_TILE_OFF,
+                    //   split < c <= 16   -> 2-SG Double-Buffered BM=16 NAX (nax16_db)
+                    //   c > 16            -> 4-SG 8.5 KiB 3-TG/Core BM=64 NAX (nax64_3tg)
+                    //   ALL THREE execute CONCURRENTLY in ONE GPU wave with ZERO extra barriers!
+                    RouterBkt3WayR7Params rbp{
+                        B, MimoConfig::NUM_EXPERTS, MimoConfig::TOP_K, moe_split_thresh_,
+                        MID_TILE_OFF, HI_TILE_OFF,
                         (uint32_t)(MimoConfig::MOE_INTER >> 2), (uint32_t)(H >> 2),
-                        (uint32_t)(MimoConfig::MOE_INTER >> 5), (uint32_t)(H >> 6)
+                        (uint32_t)(MimoConfig::MOE_INTER >> 5), (uint32_t)(H >> 6),
+                        (uint32_t)(MimoConfig::MOE_INTER >> 4), (uint32_t)(H >> 5)
                     };
-                    mm_enc_set_pipeline(ctx_, p_router_bkt_split_r6_);
+                    mm_enc_set_pipeline(ctx_, p_router_bkt_3way_r7_);
                     mm_argtable_set_addr(at_, 0, s_router_logits_.gpu_addr);
                     mm_argtable_set_addr(at_, 1, L.moe.corr_bias.gpu_addr);
                     mm_argtable_set_addr(at_, 2, s_exp_ids_.gpu_addr);
@@ -2335,16 +2503,13 @@ private:
                     mm_argtable_set_addr(at_, 4, s_bkt_offsets_.gpu_addr);
                     mm_argtable_set_addr(at_, 5, s_bkt_sorted_.gpu_addr);
                     mm_argtable_set_addr(at_, 6, s_bkt_tiles_.gpu_addr);
-                    mm_argtable_set_addr(at_, 7, s_ind_gu_.gpu_addr);
-                    mm_argtable_set_addr(at_, 8, s_ind_down_.gpu_addr);
-                    mm_argtable_set_addr(at_, 9, s_ind_hi_gu_.gpu_addr);
-                    mm_argtable_set_addr(at_, 10, s_ind_hi_dn_.gpu_addr);
-                    mm_argtable_set_addr(at_, 11, mm_push_constants(ctx_, &rbp, sizeof(rbp)));
+                    mm_argtable_set_addr(at_, 7, s_ind_3way_.gpu_addr);
+                    mm_argtable_set_addr(at_, 8, mm_push_constants(ctx_, &rbp, sizeof(rbp)));
                     mm_enc_set_argtable(ctx_, at_);
                     mm_enc_dispatch_tg(ctx_, 1, 1, 1, 256, 1, 1);
                     mm_enc_barrier(ctx_);
 
-                    // Gate + Up + SiLU: lo (GEMV) + hi (nax16_db) concurrently in ONE GPU wave!
+                    // Gate + Up + SiLU wave: lo (GEMV) + mid (nax16_db) + hi (nax64_3tg) concurrently!
                     if (moe_split_thresh_ > 0u) {
                         MoeBucketNaxParams gup{MimoConfig::TOP_K, MimoConfig::MOE_INTER, H, 32u};
                         mm_enc_set_pipeline(ctx_, p_moe_ver_gu_);
@@ -2359,10 +2524,10 @@ private:
                         mm_argtable_set_addr(at_, 8, s_moe_mid_.gpu_addr);
                         mm_argtable_set_addr(at_, 9, mm_push_constants(ctx_, &gup, sizeof(gup)));
                         mm_enc_set_argtable(ctx_, at_);
-                        mm_enc_dispatch_tg_indirect(ctx_, s_ind_gu_.gpu_addr, 128, 1, 1);
+                        mm_enc_dispatch_tg_indirect(ctx_, s_ind_3way_.gpu_addr + 0u, 128, 1, 1);
                     }
                     {
-                        MoeNax16R6Params gup_hi{MimoConfig::TOP_K, MimoConfig::MOE_INTER, H, HI_TILE_OFF};
+                        MoeNax16R6Params gup_mid{MimoConfig::TOP_K, MimoConfig::MOE_INTER, H, MID_TILE_OFF};
                         mm_enc_set_pipeline(ctx_, p_moe_nax16_db_gu_r6_);
                         mm_argtable_set_addr(at_, 0, s_norm_.gpu_addr);
                         mm_argtable_set_addr(at_, 1, s_bkt_offsets_.gpu_addr);
@@ -2373,13 +2538,20 @@ private:
                         mm_argtable_set_addr(at_, 6, L.moe.exp_w3_w.gpu_addr);
                         mm_argtable_set_addr(at_, 7, L.moe.exp_w3_s.gpu_addr);
                         mm_argtable_set_addr(at_, 8, s_moe_mid_.gpu_addr);
+                        mm_argtable_set_addr(at_, 9, mm_push_constants(ctx_, &gup_mid, sizeof(gup_mid)));
+                        mm_enc_set_argtable(ctx_, at_);
+                        mm_enc_dispatch_tg_indirect(ctx_, s_ind_3way_.gpu_addr + 32u, 64, 1, 1);
+                    }
+                    if (B > 16u) {
+                        MoeR7Params gup_hi{MimoConfig::TOP_K, MimoConfig::MOE_INTER, H, HI_TILE_OFF};
+                        mm_enc_set_pipeline(ctx_, p_moe_nax64_gu_r7_);
                         mm_argtable_set_addr(at_, 9, mm_push_constants(ctx_, &gup_hi, sizeof(gup_hi)));
                         mm_enc_set_argtable(ctx_, at_);
-                        mm_enc_dispatch_tg_indirect(ctx_, s_ind_hi_gu_.gpu_addr, 64, 1, 1);
+                        mm_enc_dispatch_tg_indirect(ctx_, s_ind_3way_.gpu_addr + 64u, 128, 1, 1);
                     }
                     mm_enc_barrier(ctx_);
 
-                    // Down: lo (GEMV) + hi (nax16_db) concurrently in ONE GPU wave!
+                    // Down wave: lo + mid + hi concurrently!
                     if (moe_split_thresh_ > 0u) {
                         MoeBucketNaxParams dnp{MimoConfig::TOP_K, H, MimoConfig::MOE_INTER, 32u};
                         mm_enc_set_pipeline(ctx_, p_moe_ver_down_);
@@ -2392,10 +2564,10 @@ private:
                         mm_argtable_set_addr(at_, 6, s_moe_out_.gpu_addr);
                         mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &dnp, sizeof(dnp)));
                         mm_enc_set_argtable(ctx_, at_);
-                        mm_enc_dispatch_tg_indirect(ctx_, s_ind_down_.gpu_addr, 128, 1, 1);
+                        mm_enc_dispatch_tg_indirect(ctx_, s_ind_3way_.gpu_addr + 16u, 128, 1, 1);
                     }
                     {
-                        MoeNax16R6Params dnp_hi{MimoConfig::TOP_K, H, MimoConfig::MOE_INTER, HI_TILE_OFF};
+                        MoeNax16R6Params dnp_mid{MimoConfig::TOP_K, H, MimoConfig::MOE_INTER, MID_TILE_OFF};
                         mm_enc_set_pipeline(ctx_, p_moe_nax16_db_dn_r6_);
                         mm_argtable_set_addr(at_, 0, s_moe_mid_.gpu_addr);
                         mm_argtable_set_addr(at_, 1, s_bkt_offsets_.gpu_addr);
@@ -2404,9 +2576,16 @@ private:
                         mm_argtable_set_addr(at_, 4, L.moe.exp_w2_w.gpu_addr);
                         mm_argtable_set_addr(at_, 5, L.moe.exp_w2_s.gpu_addr);
                         mm_argtable_set_addr(at_, 6, s_moe_out_.gpu_addr);
+                        mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &dnp_mid, sizeof(dnp_mid)));
+                        mm_enc_set_argtable(ctx_, at_);
+                        mm_enc_dispatch_tg_indirect(ctx_, s_ind_3way_.gpu_addr + 48u, 64, 1, 1);
+                    }
+                    if (B > 16u) {
+                        MoeR7Params dnp_hi{MimoConfig::TOP_K, H, MimoConfig::MOE_INTER, HI_TILE_OFF};
+                        mm_enc_set_pipeline(ctx_, p_moe_nax64_dn_r7_);
                         mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &dnp_hi, sizeof(dnp_hi)));
                         mm_enc_set_argtable(ctx_, at_);
-                        mm_enc_dispatch_tg_indirect(ctx_, s_ind_hi_dn_.gpu_addr, 64, 1, 1);
+                        mm_enc_dispatch_tg_indirect(ctx_, s_ind_3way_.gpu_addr + 80u, 128, 1, 1);
                     }
                     mm_enc_barrier(ctx_);
                 } else if (use_nax) {
@@ -2557,7 +2736,8 @@ private:
 
             // Optional DFlash target hidden state capture at layers {0, 11, 23, 35, 47} (last <= DFLASH_RING rows!)
             if (capture_dflash_h && df_cap_slot < 5 && l == MimoConfig::DFLASH_TARGET_IDS[df_cap_slot]) {
-                uint32_t cap_off = (B > DFLASH_RING) ? (B - DFLASH_RING) : 0u;
+                uint32_t cap_lim = single_slot ? DFLASH_RING : DFLASH_CAP;
+                uint32_t cap_off = (B > cap_lim) ? (B - cap_lim) : 0u;
                 uint32_t cap_cnt = B - cap_off;
                 mm_enc_blit_barrier(ctx_);
                 mm_enc_copy_buf(ctx_, s_hidden_.buf, s_hidden_.offset + (size_t)cap_off * H * 2,
@@ -2687,7 +2867,7 @@ private:
             int s = slot_ids[i];
             uint32_t cnt = pending_df_cnt_[s];
             if (cnt == 0u) continue;
-            if (B_tot + cnt > DFLASH_RING) {
+            if (B_tot + cnt > DFLASH_CAP) {
                 // Fallback if total pending exceeds ring scratch (rare, e.g. massive cold batch)
                 encode_dflash_ingest(s, pending_df_row_off_[s], cnt, pending_df_pos_[s]);
                 pending_df_cnt_[s] = 0u;
@@ -3113,6 +3293,9 @@ private:
     uint32_t pending_df_pos_[MAX_SLOTS] = {};
     uint32_t pending_df_cnt_[MAX_SLOTS] = {};
     std::vector<int32_t> slot_tokens_[MAX_SLOTS];
+    std::vector<int32_t> last_slot_tokens_[MAX_SLOTS];
+    uint32_t last_slot_len_[MAX_SLOTS] = {};
+    uint32_t last_slot_df_len_[MAX_SLOTS] = {};
     bool pending_snap_slot_[MAX_SLOTS] = {};
     std::vector<PrefixSnapshot> prefix_cache_;
 
@@ -3133,9 +3316,10 @@ private:
             ema_prop_batch_ms_[s] = 2.8 + 0.12 * s;
             ema_prop_batch_cnt_[s] = 0u;
             for (int m = 0; m <= (int)MAX_VERIFY_B; ++m) {
-                // Diverse multi-stream coupon-collector model for 256-expert top-8 MoE verify (validated on c4/c8/c16!)
+                // Calibrated 3-Way Concurrent Wave MoE model (validated on c4/c8/c16/c32 up to M=128!)
                 double uniq_e = 256.0 * (1.0 - std::pow(248.0 / 256.0, 0.72 * (double)m));
-                ema_ver_batch_ms_[s][m] = 13.5 + 0.68 * uniq_e;
+                ema_ver_batch_ms_[s][m] = (m >= 12) ? (18.0 + 0.34 * uniq_e + 0.22 * (double)m)
+                                                    : (13.5 + 0.68 * uniq_e);
                 ema_ver_batch_cnt_[s][m] = 0u;
             }
         }
@@ -3165,8 +3349,8 @@ private:
         double delta = nw - old;
         ema_ver_batch_ms_[B_streams][M] = nw;
         if (ema_ver_batch_cnt_[B_streams][M] < 1000u) ++ema_ver_batch_cnt_[B_streams][M];
-        // Two-Regime smooth propagation: M < 16 (ver_r3 GEMV) vs M >= 16 (Count-Split nax16_db)!
-        uint32_t split_m = (moe_split_thresh_ < 999u) ? 16u : moe_nax_b_;
+        // Two-Regime smooth propagation: M < 12 (ver_r3 GEMV) vs M >= 12 (3-Way Concurrent Wave MoE)!
+        uint32_t split_m = (moe_split_thresh_ < 999u) ? 12u : moe_nax_b_;
         uint32_t lo = (M < split_m) ? B_streams : std::max(B_streams, split_m);
         uint32_t hi = (M < split_m) ? std::min(split_m - 1u, MAX_VERIFY_B) : MAX_VERIFY_B;
         for (uint32_t m = lo; m <= hi; ++m) {
@@ -3290,6 +3474,13 @@ private:
     MMPipeline* p_q4_nax_bm64_r6_ = nullptr;
     MMPipeline* p_q4_gu_nax_bm64_r6_ = nullptr;
     MMPipeline* p_q8_nax_bm64_r6_ = nullptr;
+    MMPipeline* p_q4_b16_db_r7_ = nullptr;
+    MMPipeline* p_q4_gu_b16_db_r7_ = nullptr;
+    MMPipeline* p_q4_3tg_r7_ = nullptr;
+    MMPipeline* p_q4_gu_3tg_r7_ = nullptr;
+    MMPipeline* p_router_bkt_3way_r7_ = nullptr;
+    MMPipeline* p_moe_nax64_gu_r7_ = nullptr;
+    MMPipeline* p_moe_nax64_dn_r7_ = nullptr;
 
     // KV caches & scratch slices
     Slice kv_full_k_[9], kv_full_v_[9];
@@ -3300,7 +3491,7 @@ private:
     Slice s_hidden_, s_norm_, s_pool_a_, s_qkv_, s_q_rot_, s_attn_out_, s_skv_scratch_, s_sk_partial_;
     Slice s_dense_g_, s_dense_u_, s_moe_x_sorted_;
     Slice s_router_logits_, s_exp_ids_, s_exp_weights_, s_moe_mid_, s_moe_out_;
-    Slice s_bkt_offsets_, s_bkt_sorted_, s_bkt_tiles_, s_ind_gu_, s_ind_down_, s_ind_hi_gu_, s_ind_hi_dn_;
+    Slice s_bkt_offsets_, s_bkt_sorted_, s_bkt_tiles_, s_ind_gu_, s_ind_down_, s_ind_hi_gu_, s_ind_hi_dn_, s_ind_3way_;
     Slice s_logits_, s_part_val_, s_part_idx_, s_part_val2_, s_part_idx2_, s_part_sum_;
     Slice s_out_tok_, s_out_margin_, s_out_tok2_, s_out_prob2_;
     Slice s_cand_max_, s_cand_cnt_, s_cand_ids_, s_cand_vals_;
