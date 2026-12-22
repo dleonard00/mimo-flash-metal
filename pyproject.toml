@@ -3,6 +3,8 @@ name = "mimo-flash-metal"
 version = "0.1.0"
 description = "Bare-Metal Metal 4.1 + NAX + Zero-LUT Q4_0 DFlash Engine for MiMo-V2.6-Flash-MOPD on Apple M5 Ultra"
 requires-python = ">=3.12"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 dependencies = [
     "fastapi",
     "uvicorn[standard]",
