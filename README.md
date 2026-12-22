@@ -1,5 +1,7 @@
 # mimo-flash-metal
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A bare-metal C++20 and Apple Metal 4.1 inference engine and local HTTP server for **[Xiaomi MiMo-V2.6-Flash-MOPD](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-MOPD)**, specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the model's native 4-bit microscaling (`MXFP4`) Mixture-of-Experts weights, 8-bit floating-point (`FP8`) dense layers, and bundled 5-layer parallel speculative draft model (`DFlash`) — achieving **2.8× faster** single-user generation, **2× faster** long-prompt reading, and **1,188 tokens/s** across 64 simultaneous users with 100% mathematically identical output.
 
 ## Performance at a Glance
@@ -115,4 +117,4 @@ curl -s http://127.0.0.1:8099/v1/messages \
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) ([the-shop/mitnc](https://github.com/the-shop/mitnc)). Model weights remain subject to their respective upstream licenses.
