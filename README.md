@@ -2,7 +2,7 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-A bare-metal C++20 and Apple Metal 4.1 inference engine and local HTTP server for **[Xiaomi MiMo-V2.6-Flash-MOPD](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-MOPD)**, specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the model's native 4-bit microscaling (`MXFP4`) Mixture-of-Experts weights, 8-bit floating-point (`FP8`) dense layers, and bundled 5-layer parallel speculative draft model (`DFlash`) — achieving **2.8× faster** single-user generation, **2× faster** long-prompt reading, and **1,188 tokens/s** across 64 simultaneous users with 100% mathematically identical output.
+A bare-metal C++20 and Apple Metal 4.1 inference engine and local HTTP server for **[Xiaomi MiMo-V2.6-Flash-MOPD](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-MOPD)**, specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the model's native 4-bit microscaling (`MXFP4`) Mixture-of-Experts weights, 8-bit floating-point (`FP8`) dense layers, and bundled 5-layer parallel speculative draft model (`DFlash`) — achieving **2.8× faster** single-user generation, **1.85× faster** long-prompt reading, and **1,188 tokens/s** across 64 simultaneous users with 100% mathematically identical output.
 
 ## Performance at a Glance
 
@@ -12,15 +12,15 @@ All numbers below were measured live over HTTP on a single Apple M5 Ultra Mac St
 
 | Benchmark | Stock `mlx-vlm` | `mimo-flash-metal` | Improvement |
 | :--- | ---: | ---: | :--- |
-| **Single-User Speed (6-prompt median)** | 42.5 tokens/s | **119.1 tokens/s** (142.1 peak) | **2.8× faster** (3.3× at peak) |
-| **Single-User Creative (temperature 0.6)** | — | **113.7 tokens/s** mean | Exact lossless speculative sampling |
-| **Thinking Mode** | — | **171.9 tokens/s** | Full reasoning & text output blocks |
-| **Code & File Editing (prompt-lookup)** | — | **320.1 tokens/s** | **7.5×** stock single-user, 100% identical |
+| **Single-User Speed (6-prompt median)** | 42.6 tokens/s | **119.1 tokens/s** (142.1 peak) | **2.8× faster** (3.3× at peak) |
+| **Single-User Creative (temperature 0.6)** | 42.0 tokens/s | **113.7 tokens/s** mean | **2.7× faster**, exact lossless speculative sampling |
+| **Thinking Mode** | 42.1 tokens/s | **171.9 tokens/s** | **4.1× faster** (full reasoning & text blocks) |
+| **Code & File Editing (prompt-lookup)** | 42.5 tokens/s *(37.9 e2e)* | **320.1 tokens/s** | **7.5× faster**, 100% identical |
 | **4 Simultaneous Users (combined decode)** | 108.7 tokens/s | **200.5 tokens/s** (160.5 end-to-end) | **1.85× faster** (168.2 ms time to first token) |
-| **64 Simultaneous Users (deterministic)** | — | **1,187.7 tokens/s** combined (977.8 end-to-end) | **23.0×** stock single-user (**1,206.9** direct) |
-| **64 Simultaneous Users (temperature 0.6)** | — | **765.3 tokens/s** combined (650.4 end-to-end) | Exact stochastic batching at 64 users |
-| **4K / 16K Cold Prompt Reading** | 1,669 / 1,525 tokens/s | **3,196 / 3,001 tokens/s** (3,301 peak) | **1.92× / 1.97× faster** (3/3 16K needle recall) |
-| **4K / 16K Repeat Prompt Latency** | 3,364 ms (6K baseline) | **1.0 ms / 13.2 ms** exact (**65.1 / 80.6 ms** suffix) | **1,284× / 414× faster** than cold prefill |
+| **64 Simultaneous Users (deterministic)** | 452.9 comb / 240.9 e2e | **1,187.7 tokens/s** combined (977.8 end-to-end) | **2.6× comb / 4.1× e2e** (**1,206.9** direct) |
+| **64 Simultaneous Users (temperature 0.6)** | 455.9 comb / 242.6 e2e | **765.3 tokens/s** combined (650.4 end-to-end) | **1.7× comb / 2.7× e2e** (exact stochastic) |
+| **4K / 16K Cold Prompt Reading** | 1,755 / 1,626 tokens/s | **3,196 / 3,001 tokens/s** (3,301 peak) | **1.82× / 1.85× faster** (3/3 16K needle recall) |
+| **4K / 16K Repeat Prompt Latency** | 2,483 / 10,882 ms exact *(2,500 / 10,888 ms tail)* | **1.0 ms / 13.2 ms** exact (**65.1 / 80.6 ms** suffix) | **2,483× / 824×** exact (**38× / 135×** suffix) |
 | **Cold Start / Peak Memory / Swap** | 16.7 s / ~162 GB | **19.3 s / 159.5 GB / 0 MB swap** | **64 lazy slots**, lower memory than stock |
 
 ## What This Engine Accomplishes
@@ -37,6 +37,15 @@ All numbers below were measured live over HTTP on a single Apple M5 Ultra Mac St
 - **3-Way Concurrent Wave Mixture-of-Experts & Fast `DFlash` Drafting:** Routes active experts concurrently in one GPU wave according to token count per expert, while running the bundled 5-layer parallel `DFlash` draft model in bank-conflict-free 4-bit tiles and reading draft context weights once across all active users. An adaptive Bayesian pruner chooses optimal draft depths per user.
 - **Direct-Device Sliding-Window Attention & Escalating Prompt-Lookup Editing:** Uses 2-barrier Flash Attention for full-attention layers and direct-device kernels for sliding-window layers to double cold prompt reading speed. For deterministic code editing, escalating prompt-lookup matching proposes up to 127 verbatim tokens per pass, reaching **320.1 tokens/s**.
 - **Native C++20 HTTP Server & Zero-Cost Exact-Repeat Cache:** Keeps Python completely off the token-generation hot path with a native C++20 server, fast cached prompt tokenization, micro-burst request coalescing, and deterministic exact-repeat prefix caching.
+
+## Quality & Accuracy (gBench)
+
+Evaluated end-to-end over the live HTTP server with `gBench` (`--eval-limit 10`):
+
+- **Golden Set Gate:** **13/14** (100% pass on `tool_use` 2/2, `chat_template` 4/4, `math`, `safety`, `structured_output`, `translation`, and `exact_knowledge`; 1 model-verdict `code_canonical` trailing-markdown/syntax formatting item).
+- **Tier 2 Benchmark Suite (`8/8` text suites):** **60.9%** raw overall → **60.9%** nuanced adjusted overall (**+0.0 pts**).
+- **Standout Suites:** `GSM8K` **100.0%**, `SEAL-Tools` **92.5%**, `MMLU-Redux` **90.0%** (`AMC/AIME` 50.0%, `NexusRaven` 50.0%).
+- **Tool Calling & Chat Templates:** Structured OpenAI `tool_calls` (streaming and non-streaming) and `role: "tool"` / chat-template handling are verified live over HTTP.
 
 ## Development Methodology
 
