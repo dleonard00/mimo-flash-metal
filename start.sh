@@ -3,15 +3,14 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ -f "$DIR/.env" ]]; then set -a; source "$DIR/.env"; set +a; fi
 cd "$DIR"
 
 HOST="${HOST:-${MIMO_FLASH_HOST:-0.0.0.0}}"
 PORT="${PORT:-${MIMO_FLASH_PORT:-8099}}"
 MAX_CTX="${MAX_CTX:-${MIMO_FLASH_MAX_CTX:-32768}}"
 SLOTS="${SLOTS:-${MIMO_FLASH_SLOTS:-64}}"
-DEFAULT_MODEL_DIR="$HOME/apps/ai/models/xiaomi/MiMo-V2.6-Flash-MOPD"
-[[ ! -d "$DEFAULT_MODEL_DIR" ]] && DEFAULT_MODEL_DIR="/Users/Shared/ai/models/xiaomi/MiMo-V2.6-Flash-MOPD"
-[[ ! -d "$DEFAULT_MODEL_DIR" ]] && DEFAULT_MODEL_DIR="$HOME/models/XiaomiMiMo/MiMo-V2.6-Flash-MOPD"
+DEFAULT_MODEL_DIR="$HOME/models/XiaomiMiMo/MiMo-V2.6-Flash-MOPD"
 MODEL_DIR="${MODEL_DIR:-${MIMO_FLASH_MODEL_DIR:-$DEFAULT_MODEL_DIR}}"
 MODEL_NAME="${MODEL_NAME:-${MIMO_FLASH_MODEL_NAME:-mimo-v2.6-flash}}"
 NO_DFLASH="${MIMO_NO_DFLASH:-0}"

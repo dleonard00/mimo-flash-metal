@@ -1564,9 +1564,7 @@ int main(int argc, char** argv) {
     };
 
     std::string home = std::getenv("HOME") ? std::getenv("HOME") : ".";
-    std::string def_model = home + "/apps/ai/models/xiaomi/MiMo-V2.6-Flash-MOPD";
-    if (access(def_model.c_str(), R_OK) != 0) def_model = "/Users/Shared/ai/models/xiaomi/MiMo-V2.6-Flash-MOPD";
-    if (access(def_model.c_str(), R_OK) != 0) def_model = home + "/models/XiaomiMiMo/MiMo-V2.6-Flash-MOPD";
+    std::string def_model = home + "/models/XiaomiMiMo/MiMo-V2.6-Flash-MOPD";
 
     std::string model_dir  = get_env2("MODEL_DIR", "MIMO_FLASH_MODEL_DIR", def_model.c_str());
     std::string model_name = get_env2("MODEL_NAME", "MIMO_FLASH_MODEL_NAME", "mimo-v2.6-flash");
