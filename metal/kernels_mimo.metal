@@ -1584,15 +1584,16 @@ struct QkvPrepParams {
 // scales V by v_scale, writes Q_rot and writes K/V into per-slot KV cache!
 // Grid = (q_heads + kv_heads, B), TG = (192)
 kernel void mimo_qkv_rope_kv_write(
-    device const bfloat* qkv       [[buffer(0)]], // [B, qkv_dim]
-    device const int32_t* slot_ids [[buffer(1)]], // [B]
-    device const uint32_t* pos_ids [[buffer(2)]], // [B]
-    device bfloat* q_out           [[buffer(3)]], // [B, 64, 192] or [64, B, 192]
-    device bfloat* k_cache         [[buffer(4)]], // Full: [MAX_SLOTS, 4, max_ctx, 192]; SWA: [MAX_SLOTS, 4096, 8, 192]
-    device bfloat* v_cache         [[buffer(5)]], // Full: [MAX_SLOTS, 4, max_ctx, 128]; SWA: [MAX_SLOTS, 4096, 8, 128]
-    constant QkvPrepParams& p      [[buffer(6)]],
-    uint2 tgid                     [[threadgroup_position_in_grid]],
-    uint tid                       [[thread_index_in_threadgroup]]
+    device const bfloat* qkv             [[buffer(0)]], // [B, qkv_dim]
+    device const int32_t* slot_ids       [[buffer(1)]], // [B]
+    device const uint32_t* pos_ids       [[buffer(2)]], // [B]
+    device bfloat* q_out                 [[buffer(3)]], // [B, 64, 192] or [64, B, 192]
+    device bfloat* k_cache               [[buffer(4)]], // SWA: [MAX_SLOTS, 8, SWA_RING, 192]
+    device bfloat* v_cache               [[buffer(5)]], // SWA: [MAX_SLOTS, 8, SWA_RING, 128]
+    constant QkvPrepParams& p            [[buffer(6)]],
+    device const FullKvLayerTable* ftbl  [[buffer(7)]], // Full: per-slot elastic [4, cap, dim]
+    uint2 tgid                           [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]]
 ) {
     uint h = tgid.x;
     uint b = tgid.y;
@@ -1600,7 +1601,7 @@ kernel void mimo_qkv_rope_kv_write(
 
     device const bfloat* row = qkv + (uint64_t)b * p.qkv_dim;
     uint pos = pos_ids[b];
-    float fpos = (float)pos;
+    const bool is_full = (p.is_swa == 0u);
 
     if (h < p.q_heads) {
         device const bfloat* q_src = row + h * p.head_dim;
@@ -1609,7 +1610,7 @@ kernel void mimo_qkv_rope_kv_write(
         if (tid < 32u) {
             float x0 = (float)q_src[tid];
             float x1 = (float)q_src[tid + 32u];
-            apply_neox_rope_pair(x0, x1, tid, fpos, p.rope_base);
+            apply_neox_rope_pair_exact(x0, x1, tid, pos, is_full);
             q_dst[tid] = (bfloat)x0;
             q_dst[tid + 32u] = (bfloat)x1;
         } else if (tid >= 64u) {
@@ -1620,17 +1621,27 @@ kernel void mimo_qkv_rope_kv_write(
         if (kvh >= p.kv_heads) return;
         uint slot = (uint)slot_ids[b];
         uint kv_pos = (b == p.tree_row) ? p.tree_kv_pos : pos;
-        uint cpos = p.is_swa ? (kv_pos & (p.cache_cap - 1u)) : kv_pos;
 
         uint k_off = p.q_heads * p.head_dim + kvh * p.head_dim;
         device const bfloat* k_src = row + k_off;
-        // Head-major for BOTH Full and SWA: [slot, kvh, cpos, dim]
-        uint64_t k_idx = (uint64_t)kvh * p.cache_cap + cpos;
-        device bfloat* k_dst = k_cache + (uint64_t)slot * p.slot_stride_k + k_idx * p.head_dim;
+        // Head-major for BOTH Full (elastic per-slot) and SWA (ring): [kvh, cpos, dim]
+        device bfloat* k_dst;
+        device bfloat* v_dst;
+        if (!is_full) {
+            uint cpos = kv_pos & (p.cache_cap - 1u);
+            uint64_t k_idx = (uint64_t)kvh * p.cache_cap + cpos;
+            k_dst = k_cache + (uint64_t)slot * p.slot_stride_k + k_idx * p.head_dim;
+            v_dst = v_cache + (uint64_t)slot * p.slot_stride_v + k_idx * p.v_dim;
+        } else {
+            uint cap = ftbl->caps[slot];
+            uint64_t k_idx = (uint64_t)kvh * cap + kv_pos;
+            k_dst = ftbl->k_ptrs[slot] + k_idx * p.head_dim;
+            v_dst = ftbl->v_ptrs[slot] + k_idx * p.v_dim;
+        }
         if (tid < 32u) {
             float x0 = (float)k_src[tid];
             float x1 = (float)k_src[tid + 32u];
-            apply_neox_rope_pair(x0, x1, tid, fpos, p.rope_base);
+            apply_neox_rope_pair_exact(x0, x1, tid, pos, is_full);
             k_dst[tid] = (bfloat)x0;
             k_dst[tid + 32u] = (bfloat)x1;
         } else if (tid >= 64u) {
@@ -1639,8 +1650,6 @@ kernel void mimo_qkv_rope_kv_write(
 
         if (tid < p.v_dim) {
             uint v_off = p.q_heads * p.head_dim + p.kv_heads * p.head_dim + kvh * p.v_dim;
-            uint64_t v_idx = (uint64_t)kvh * p.cache_cap + cpos;
-            device bfloat* v_dst = v_cache + (uint64_t)slot * p.slot_stride_v + v_idx * p.v_dim;
             v_dst[tid] = (bfloat)((float)row[v_off + tid] * p.v_scale);
         }
     }
@@ -1667,17 +1676,18 @@ struct GqaDecodeParams {
 // 8 simdgroups (256 threads) split the KV positions; each lane holds 6 Q/K dims (192) & 4 V dims (128).
 // Grid = (q_heads, B), TG = (256)
 kernel void mimo_gqa_decode_sdpa(
-    device const bfloat* q_in      [[buffer(0)]], // [B, 64, 192]
-    device const bfloat* k_cache   [[buffer(1)]],
-    device const bfloat* v_cache   [[buffer(2)]],
-    device const float* sink_bias  [[buffer(3)]], // [64] (valid iff has_sink)
-    device const int32_t* slot_ids [[buffer(4)]], // [B]
-    device const uint32_t* pos_ids [[buffer(5)]], // [B] (causal: attend 0..pos_ids[b] inclusive!)
-    device bfloat* out             [[buffer(6)]], // [B, 64, 128]
-    constant GqaDecodeParams& p    [[buffer(7)]],
-    uint2 tgid                     [[threadgroup_position_in_grid]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint lane                      [[thread_index_in_simdgroup]]
+    device const bfloat* q_in            [[buffer(0)]], // [B, 64, 192]
+    device const bfloat* k_cache         [[buffer(1)]],
+    device const bfloat* v_cache         [[buffer(2)]],
+    device const float* sink_bias        [[buffer(3)]], // [64] (valid iff has_sink)
+    device const int32_t* slot_ids       [[buffer(4)]], // [B]
+    device const uint32_t* pos_ids       [[buffer(5)]], // [B] (causal: attend 0..pos_ids[b] inclusive!)
+    device bfloat* out                   [[buffer(6)]], // [B, 64, 128]
+    constant GqaDecodeParams& p          [[buffer(7)]],
+    device const FullKvLayerTable* ftbl  [[buffer(8)]], // Full: per-slot elastic [4, cap, dim]
+    uint2 tgid                           [[threadgroup_position_in_grid]],
+    uint sg                              [[simdgroup_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]]
 ) {
     uint h = tgid.x;
     uint b = tgid.y;
@@ -1700,9 +1710,17 @@ kernel void mimo_gqa_decode_sdpa(
     float q4 = (float)q_ptr[lane * 6u + 4u] * sc2;
     float q5 = (float)q_ptr[lane * 6u + 5u] * sc2;
 
-    // Head-major layout for BOTH Full and SWA: [slot, kvh, cpos, dim]
-    device const bfloat* kb = k_cache + (uint64_t)slot * p.slot_stride_k + (uint64_t)kvh * p.cache_cap * 192u;
-    device const bfloat* vb = v_cache + (uint64_t)slot * p.slot_stride_v + (uint64_t)kvh * p.cache_cap * 128u;
+    // Head-major layout for BOTH Full (elastic per-slot) and SWA (ring): [kvh, cpos, dim]
+    device const bfloat* kb;
+    device const bfloat* vb;
+    if (p.is_swa != 0u) {
+        kb = k_cache + (uint64_t)slot * p.slot_stride_k + (uint64_t)kvh * p.cache_cap * 192u;
+        vb = v_cache + (uint64_t)slot * p.slot_stride_v + (uint64_t)kvh * p.cache_cap * 128u;
+    } else {
+        uint cap = ftbl->caps[slot];
+        kb = ftbl->k_ptrs[slot] + (uint64_t)kvh * cap * 192u;
+        vb = ftbl->v_ptrs[slot] + (uint64_t)kvh * cap * 128u;
+    }
     uint64_t k_step = 192ull;
     uint64_t v_step = 128ull;
     uint cap_mask = p.cache_cap - 1u;
@@ -1839,7 +1857,7 @@ kernel void dflash_qk_norm_rope(
     device bfloat* dst = out + ((uint64_t)dst_row * p.n_heads + h) * 128u;
     if (tid < 32u) {
         float x0 = tmp[tid], x1 = tmp[tid + 32u];
-        apply_neox_rope_pair(x0, x1, tid, (float)pos, p.rope_base);
+        apply_neox_rope_pair_exact(x0, x1, tid, pos, false);
         dst[tid] = (bfloat)x0;
         dst[tid + 32u] = (bfloat)x1;
     } else if (tid >= 64u) {
@@ -1911,7 +1929,7 @@ kernel void dflash_qk_norm_rope_batch(
     device bfloat* dst = out + ((uint64_t)b * p.n_heads + h) * 128u;
     if (tid < 32u) {
         float x0 = tmp[tid], x1 = tmp[tid + 32u];
-        apply_neox_rope_pair(x0, x1, tid, (float)pos, p.rope_base);
+        apply_neox_rope_pair_exact(x0, x1, tid, pos, false);
         dst[tid] = (bfloat)x0;
         dst[tid + 32u] = (bfloat)x1;
     } else if (tid >= 64u) {

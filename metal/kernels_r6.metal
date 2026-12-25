@@ -563,7 +563,7 @@ kernel void dflash_qk_norm_rope_ingest_batch_r6(
     device bfloat* dst = k_ring + (uint64_t)sl * p.slot_stride + ((uint64_t)dst_row * p.n_heads + h) * 128u;
     if (tid < 32u) {
         float x0 = tmp[tid], x1 = tmp[tid + 32u];
-        r6_apply_neox_rope_pair(x0, x1, tid, (float)pos, p.rope_base);
+        apply_neox_rope_pair_exact(x0, x1, tid, pos, false);
         dst[tid] = (bfloat)x0;
         dst[tid + 32u] = (bfloat)x1;
     } else if (tid >= 64u) {

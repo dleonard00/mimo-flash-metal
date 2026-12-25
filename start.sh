@@ -8,7 +8,7 @@ cd "$DIR"
 
 HOST="${HOST:-${MIMO_FLASH_HOST:-0.0.0.0}}"
 PORT="${PORT:-${MIMO_FLASH_PORT:-8099}}"
-MAX_CTX="${MAX_CTX:-${MIMO_FLASH_MAX_CTX:-32768}}"
+MAX_CTX="${MAX_CTX:-${MIMO_FLASH_MAX_CTX:-524288}}"
 SLOTS="${SLOTS:-${MIMO_FLASH_SLOTS:-64}}"
 DEFAULT_MODEL_DIR="$HOME/models/XiaomiMiMo/MiMo-V2.6-Flash-MOPD"
 MODEL_DIR="${MODEL_DIR:-${MIMO_FLASH_MODEL_DIR:-$DEFAULT_MODEL_DIR}}"
@@ -42,14 +42,14 @@ Options:
   --no-dflash           Disable DFlash speculative decoding (pure AR)
   --dflash-quant MODE   DFlash quantization: q4, q4_body, q8, bf16 (default: $MIMO_DFLASH_QUANT)
   --dflash-pruner MODE  DFlash pruner: bayes, tau, fixed (default: $MIMO_DFLASH_PRUNER)
-  --batch-max-m N       Max batched verify rows for c2..c4 R* pruner (default: $MIMO_BATCH_MAX_M)
+  --batch-max-m N       Max batched verify rows for c2..c4 R* pruner (default: ${MIMO_BATCH_MAX_M:-24})
   -h, --help            Show this help message
 
 Environment variables:
   MODEL_DIR / MIMO_FLASH_MODEL_DIR   Model directory path
   HOST / MIMO_FLASH_HOST             Bind address (default: 0.0.0.0)
   PORT / MIMO_FLASH_PORT             HTTP listen port (default: 8099)
-  MAX_CTX / MIMO_FLASH_MAX_CTX       Max context length (default: 32768)
+  MAX_CTX / MIMO_FLASH_MAX_CTX       Max context length (default: 524288; supports up to 1048576)
   MIMO_DFLASH_QUANT                  DFlash weight format (default: q4)
   MIMO_DFLASH_PRUNER                 c1 pruner mode (default: bayes)
   MIMO_DFLASH_TAU                    Static tau threshold if pruner=tau (default: 0.65)
@@ -107,7 +107,7 @@ cmd_start() {
   if [[ ! -f "$DIR/build/mimo-flash-http" || ! -f "$DIR/build/mimo.metallib" ]]; then
     need_build=1
   else
-    for f in "$DIR"/metal/*.metal "$DIR"/src/*.hpp "$DIR"/src/*.cpp "$DIR"/native/*.mm "$DIR"/native/*.h; do
+    for f in "$DIR"/metal/*.metal "$DIR"/src/*.hpp "$DIR"/src/*.cpp "$DIR"/include/*.hpp "$DIR"/native/*.mm "$DIR"/native/*.h; do
       if [[ "$f" -nt "$DIR/build/mimo-flash-http" || "$f" -nt "$DIR/build/mimo.metallib" ]]; then
         need_build=1
         break

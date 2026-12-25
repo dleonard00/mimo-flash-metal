@@ -20,12 +20,14 @@ def main():
         tokenizer_file=str(model_dir / "tokenizer.json"),
         chat_template=tpl_path.read_text() if tpl_path.exists() else None,
     )
-    # Move 37 Offset-Mapped LCP Prefix Tokenization Cache (LRU of 4 prompts >= 1024 chars):
+    # Move 37 Offset-Mapped LCP Prefix Tokenization Cache (LRU of 4 prompts in [1024, 262144] chars):
     # Splits strictly at hard newline pretokenizer boundaries (\n not followed by \r/\n) -> 100% bit-exact, 35x faster 16K warm!
+    # Prompts > 262144 chars bypass offset mapping to avoid Python heap bloat at 256K-1M context.
+    MAX_CACHE_CHARS = 262144
     prefix_cache = []  # list of (text, ids, ends)
 
     def encode_cached(text: str):
-        if len(text) < 1024:
+        if len(text) < 1024 or len(text) > MAX_CACHE_CHARS:
             return tok.encode(text, add_special_tokens=False)
         best_cut = 0
         best_entry = None
@@ -109,21 +111,98 @@ def main():
                 tools = body.get("tools")
                 has_tools = bool(tools)
                 if tools:
-                    ct_kwargs["tools"] = tools
+                    norm_tools = []
+                    for t in tools:
+                        if isinstance(t, dict) and "input_schema" in t and "function" not in t:
+                            norm_tools.append({
+                                "type": "function",
+                                "function": {
+                                    "name": t.get("name", ""),
+                                    "description": t.get("description", ""),
+                                    "parameters": t.get("input_schema") or {},
+                                },
+                            })
+                        else:
+                            norm_tools.append(t)
+                    ct_kwargs["tools"] = norm_tools
 
                 norm_msgs = []
                 for m in messages:
                     role = m.get("role", "user")
                     content = m.get("content", "")
+                    if content is None:
+                        content = ""
+                    reasoning_content = m.get("reasoning_content")
+                    raw_tcs = m.get("tool_calls")
+                    parsed_tcs = []
+                    tool_results = []
+
                     if isinstance(content, list):
-                        parts = []
+                        text_parts = []
+                        thinking_parts = []
                         for p in content:
                             if isinstance(p, str):
-                                parts.append(p)
-                            elif isinstance(p, dict) and p.get("type") == "text":
-                                parts.append(p.get("text", ""))
-                        content = "".join(parts)
-                    norm_msgs.append({"role": role, "content": content})
+                                text_parts.append(p)
+                            elif isinstance(p, dict):
+                                ptype = p.get("type")
+                                if ptype == "text":
+                                    text_parts.append(p.get("text", ""))
+                                elif ptype == "thinking":
+                                    thinking_parts.append(p.get("thinking", ""))
+                                elif ptype == "tool_use":
+                                    parsed_tcs.append({
+                                        "function": {
+                                            "name": p.get("name", ""),
+                                            "arguments": p.get("input") if isinstance(p.get("input"), dict) else {},
+                                        }
+                                    })
+                                elif ptype == "tool_result":
+                                    rc = p.get("content", "")
+                                    if isinstance(rc, list):
+                                        rc = "".join(
+                                            x.get("text", "") if isinstance(x, dict) else str(x)
+                                            for x in rc
+                                        )
+                                    tool_results.append(str(rc))
+                        content = "".join(text_parts)
+                        if thinking_parts and not reasoning_content:
+                            reasoning_content = "".join(thinking_parts)
+
+                    if raw_tcs and isinstance(raw_tcs, list):
+                        for tc in raw_tcs:
+                            if not isinstance(tc, dict):
+                                continue
+                            fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                            args = fn.get("arguments", {})
+                            if isinstance(args, str):
+                                try:
+                                    args = json.loads(args)
+                                except Exception:
+                                    pass
+                            parsed_tcs.append({
+                                "function": {
+                                    "name": fn.get("name", ""),
+                                    "arguments": args,
+                                }
+                            })
+
+                    if tool_results:
+                        for tr in tool_results:
+                            norm_msgs.append({"role": "tool", "content": tr})
+                        if content:
+                            norm_msgs.append({"role": role, "content": content})
+                        continue
+
+                    nm = {"role": role, "content": content}
+                    if isinstance(reasoning_content, str) and reasoning_content:
+                        nm["reasoning_content"] = reasoning_content
+                    if parsed_tcs:
+                        nm["tool_calls"] = parsed_tcs
+                    if m.get("name"):
+                        nm["name"] = m["name"]
+                    if m.get("tool_call_id"):
+                        nm["tool_call_id"] = m["tool_call_id"]
+                    norm_msgs.append(nm)
 
                 rendered = tok.apply_chat_template(
                     norm_msgs, tokenize=False, add_generation_prompt=True,

@@ -1,9 +1,9 @@
 SDK := macosx
 METAL := xcrun -sdk $(SDK) metal -std=metal4.1 -O3 -ffast-math -I metal
 METALLIB := xcrun -sdk $(SDK) metallib
-CXX := xcrun -sdk $(SDK) clang++ -O3 -std=c++20 -arch arm64
+CXX := xcrun -sdk $(SDK) clang++ -O3 -std=c++20 -arch arm64 -Wall -Wextra -Wno-unused-parameter
 
-INCLUDES := -I native -I src
+INCLUDES := -I native -I src -I include
 LDFLAGS := -lpthread -framework Metal -framework Foundation -framework Accelerate
 
 all: build/mimo.metallib build/mimo-test build/libmimo_metal.dylib build/mimo-flash-http
@@ -44,7 +44,7 @@ build/test_main.o: src/test_main.cpp src/engine.hpp src/weights.hpp src/arena.hp
 build/c_api.o: src/c_api.cpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
 	$(CXX) -fPIC $(INCLUDES) -c src/c_api.cpp -o $@
 
-build/http_server.o: src/http_server.cpp src/bpe_detok.hpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
+build/http_server.o: src/http_server.cpp src/bpe_detok.hpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h include/mm_sidecar_client.hpp | build
 	$(CXX) $(INCLUDES) -c src/http_server.cpp -o $@
 
 build/mimo-test: build/test_main.o build/metal_bridge.o

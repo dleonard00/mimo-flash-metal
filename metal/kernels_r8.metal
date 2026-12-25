@@ -203,18 +203,19 @@ struct GqaDecodeR8Params {
 
 [[max_total_threads_per_threadgroup(256)]]
 kernel void mimo_gqa_decode_grouped_r8(
-    device const bfloat* q_in       [[buffer(0)]], // [B, 64, 192]
-    device const bfloat* k_cache    [[buffer(1)]],
-    device const bfloat* v_cache    [[buffer(2)]],
-    device const float* sink_bias   [[buffer(3)]], // [64] (valid iff has_sink)
-    device const int32_t* slot_ids  [[buffer(4)]], // [B]
-    device const uint32_t* pos_ids  [[buffer(5)]], // [B]
-    device bfloat* out              [[buffer(6)]], // [B, 64, 128]
-    constant GqaDecodeR8Params& p   [[buffer(7)]],
-    uint2 tgid                      [[threadgroup_position_in_grid]],
-    uint tid                        [[thread_index_in_threadgroup]],
-    uint sg                         [[simdgroup_index_in_threadgroup]],
-    uint lane                       [[thread_index_in_simdgroup]]
+    device const bfloat* q_in            [[buffer(0)]], // [B, 64, 192]
+    device const bfloat* k_cache         [[buffer(1)]],
+    device const bfloat* v_cache         [[buffer(2)]],
+    device const float* sink_bias        [[buffer(3)]], // [64] (valid iff has_sink)
+    device const int32_t* slot_ids       [[buffer(4)]], // [B]
+    device const uint32_t* pos_ids       [[buffer(5)]], // [B]
+    device bfloat* out                   [[buffer(6)]], // [B, 64, 128]
+    constant GqaDecodeR8Params& p        [[buffer(7)]],
+    device const FullKvLayerTable* ftbl  [[buffer(8)]], // Full: per-slot elastic [4, cap, dim]
+    uint2 tgid                           [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]],
+    uint sg                              [[simdgroup_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]]
 ) {
     const uint kvh = tgid.x;
     const uint b   = tgid.y;
@@ -247,8 +248,16 @@ kernel void mimo_gqa_decode_grouped_r8(
         q1_hi = float2(*(device const bfloat2*)(qp1 + 128u + lane * 2u)) * sc2;
     }
 
-    device const bfloat* kb = k_cache + (uint64_t)slot * p.slot_stride_k + (uint64_t)kvh * p.cache_cap * 192u;
-    device const bfloat* vb = v_cache + (uint64_t)slot * p.slot_stride_v + (uint64_t)kvh * p.cache_cap * 128u;
+    device const bfloat* kb;
+    device const bfloat* vb;
+    if (p.is_swa != 0u) {
+        kb = k_cache + (uint64_t)slot * p.slot_stride_k + (uint64_t)kvh * p.cache_cap * 192u;
+        vb = v_cache + (uint64_t)slot * p.slot_stride_v + (uint64_t)kvh * p.cache_cap * 128u;
+    } else {
+        const uint cap = ftbl->caps[slot];
+        kb = ftbl->k_ptrs[slot] + (uint64_t)kvh * cap * 192u;
+        vb = ftbl->v_ptrs[slot] + (uint64_t)kvh * cap * 128u;
+    }
 
     threadgroup bfloat smK[8 * 192]; // 3.0 KiB
     threadgroup bfloat smV[8 * 128]; // 2.0 KiB -> total 5.0 KiB!

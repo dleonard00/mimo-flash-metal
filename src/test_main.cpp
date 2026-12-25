@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
                 temps[i] = 0.0f; top_ks[i] = 0; top_ps[i] = 1.0f; rngs[i] = 42u + i;
             }
             double pf_ms = 0.0;
-            bool ok = eng.prefill_batch_cold(sids, ptrs, df, temps, top_ks, top_ps, rngs, anchors, &pf_ms);
+            (void)eng.prefill_batch_cold(sids, ptrs, df, temps, top_ks, top_ps, rngs, anchors, &pf_ms);
             std::vector<std::vector<int32_t>> outs(N);
             for (uint32_t i = 0; i < N; ++i) outs[i].push_back(anchors[i]);
             auto t0 = std::chrono::steady_clock::now();
